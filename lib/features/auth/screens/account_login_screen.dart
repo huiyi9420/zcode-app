@@ -13,6 +13,7 @@ import '../../../../data/models/zcode_account.dart';
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
 import '../../../providers/app_providers.dart';
+import '../connect_device.dart';
 
 /// OAuth 回调 URL 解析结果 (design §1.1)
 ///
@@ -271,17 +272,25 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
         provider: _provider ?? OAuthProvider.zai,
       );
       appLog.i('[AccountLogin] 换票成功: jwt=${tokens.zcodeJwtToken.length} 字符');
-      await ref
-          .read(authRepositoryProvider)
-          .saveAccount(
-            ZcodeAccount(
-              jwt: tokens.zcodeJwtToken,
-              provider: (_provider ?? OAuthProvider.zai).wireName,
-              userInfo: tokens.userInfo,
-            ),
-          );
+      final account = ZcodeAccount(
+        jwt: tokens.zcodeJwtToken,
+        provider: (_provider ?? OAuthProvider.zai).wireName,
+        userInfo: tokens.userInfo,
+      );
+      await ref.read(authRepositoryProvider).saveAccount(account);
       appLog.i('[AccountLogin] OAuth 换票成功');
       if (!mounted) return;
+      // 扫码后登录: 接力连接扫到的那台桌面端 (替换路由: 回退不再回到授权页)
+      final pendingScan = ref.read(pendingScanTargetProvider);
+      if (pendingScan != null) {
+        ref.read(pendingScanTargetProvider.notifier).state = null;
+        await connectScannedTarget(context, ref, pendingScan, account);
+        // 连接成功/切换账号时上面已经跳走; 走到这里说明提示框被取消或桌面端
+        // 离线 — 账号已登录, 落到设备选择页, 不能停在「正在完成登录」的转圈上
+        if (!mounted) return;
+        context.go(AppRoutes.devicePicker);
+        return;
+      }
       // 替换路由: 回退不再回到授权页
       context.go(AppRoutes.devicePicker);
     } catch (e) {

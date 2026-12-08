@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../network/reconnect_policy.dart';
 import '../network/zcode_account_api.dart';
+import 'relay_auth_error.dart';
 import 'relay_events.dart';
 import 'relay_protocol.dart';
 import 'rpc_codec.dart';
@@ -184,8 +185,16 @@ class RelayClient {
 
   static const _heartbeatInterval = Duration(seconds: 30);
 
-  RelayClient({required this.config, this.logger, ReconnectBackoff? backoff})
-    : _backoff = backoff ?? ReconnectBackoff();
+  /// 握手等待上限 (auth_init 发出 → pair_status=matched)。默认 15s;
+  /// 测试里调短以覆盖超时分支。
+  final Duration handshakeTimeout;
+
+  RelayClient({
+    required this.config,
+    this.logger,
+    ReconnectBackoff? backoff,
+    this.handshakeTimeout = const Duration(seconds: 15),
+  }) : _backoff = backoff ?? ReconnectBackoff();
 
   void _log(String level, String msg) => logger?.call(level, msg);
 
@@ -282,6 +291,8 @@ class RelayClient {
     // 等待认证完成
     final authCompleter = Completer<void>();
     _authCompleter = authCompleter;
+    _pairWaiting = false;
+    _handshakeRejected = false;
 
     // Step 1: 发送 auth_init
     // ★ 不带 role 字段 (web 3.16.2 实测形态, 带了可能被拒)
@@ -296,10 +307,24 @@ class RelayClient {
       'client_ts': _ts(),
     });
 
-    await authCompleter.future.timeout(
-      const Duration(seconds: 15),
-      onTimeout: () => throw TimeoutException('Auth timeout'),
-    );
+    // Step 2: 等 auth_ack / pair_status_ack 的 pair_status=matched
+    // - error 帧: _onMessage 立刻以 RelayAuthException 结束等待 (不再干等到超时)
+    // - pair_status=waiting: 桌面端此刻不在线, 保持连接等它上线
+    // 两种失败都关连接并置 error: 同一份凭据重连只会得到同一个结果。
+    try {
+      await authCompleter.future.timeout(
+        handshakeTimeout,
+        onTimeout: () => _pairWaiting
+            ? throw pairTimeoutException()
+            : throw authTimeoutException(),
+      );
+    } on Object {
+      _rejectHandshake();
+      rethrow;
+    } finally {
+      // 握手已定局: 之后到达的 ack/error 不再碰这个 completer
+      _authCompleter = null;
+    }
 
     _startHeartbeat();
     // 认证成功才重置退避: 之前每次重连都在这里清零, 导致永远 2s 猛重连
@@ -322,7 +347,11 @@ class RelayClient {
       // 连接看似健在: 可能只是抖动, 但也可能 TCP 已半开 → 探活
       _log('info', 'onNetworkRestored(): 连接看似健在, 心跳探活');
       try {
-        _sendRaw({'type': 'pair_status_query', 'client_ts': _ts()});
+        _sendRaw({
+          'type': 'pair_status_query',
+          'device_sid': config.deviceSid,
+          'client_ts': _ts(),
+        });
       } catch (e) {
         _log('warn', 'onNetworkRestored(): 探活发送失败, 强制重连: $e');
         await _forceReconnect();
@@ -349,6 +378,28 @@ class RelayClient {
   }
 
   Completer<void>? _authCompleter;
+
+  /// auth_ack 回了 pair_status=waiting (桌面端不在线, 等它上线中)
+  bool _pairWaiting = false;
+
+  /// 握手已判失败: 随后的 _onDone 不得再排重连 (见 _rejectHandshake)
+  bool _handshakeRejected = false;
+
+  /// 握手失败 (服务端拒绝 / 无响应 / 桌面端未上线): 关连接并置 error。
+  ///
+  /// 先置 [_handshakeRejected] 再关 socket — _onDone 是异步到达的,
+  /// 靠这个标志跳过 _scheduleReconnect。
+  void _rejectHandshake() {
+    _handshakeRejected = true;
+    _heartbeatTimer?.cancel();
+    _backoff.reset();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    final s = _socket;
+    _socket = null;
+    unawaited(s?.close());
+    _setState(RelayConnectionState.error);
+  }
 
   /// 账号链路: 取 JWT → 换短时 terminal token → 拼 ws2 URL
   ///
@@ -399,6 +450,9 @@ class RelayClient {
   Future<bool> _probeLiveness() async {
     final c = Completer<bool>();
     _livenessProbe = c;
+    // 终端角色带 device_sid — 与上游 Android 版实测可用的形态一致。
+    // 桌面端 bundle 里的 strictObject({type, client_ts}) 是「设备角色」自己的
+    // 发包校验, 不能拿来推断终端角色的服务端 schema。
     _sendRaw({
       'type': 'pair_status_query',
       'device_sid': config.deviceSid,
@@ -566,11 +620,19 @@ class RelayClient {
         if (!(_livenessProbe?.isCompleted ?? true)) {
           _livenessProbe!.complete(true);
         }
+        // waiting → matched 的推进也走这条 (桌面端稍后上线后服务端的应答/推送)
+        _completeAuthIfMatched(msg['pair_status'] as String?);
       case 'data':
         _handleData(msg['payload'] as Map<String, dynamic>);
       case 'error':
-        final code = msg['code'] ?? 'unknown';
-        _log('error', 'Server error: $code');
+        final code = '${msg['code'] ?? 'unknown'}';
+        final detail = msg['message'];
+        _log('error', 'Server error: $code${detail == null ? '' : ' ($detail)'}');
+        // 握手阶段的 error 帧 = 请求被明确拒绝: 立刻以可读原因结束认证等待
+        final auth = _authCompleter;
+        if (auth != null && !auth.isCompleted) {
+          auth.completeError(relayAuthExceptionFor(code));
+        }
         if (!_errorController.isClosed)
           _errorController.add('Server error: $code');
       default:
@@ -579,14 +641,39 @@ class RelayClient {
   }
 
   void _handleAuthAck(Map<String, dynamic> msg) {
-    final terminalSid = msg['terminal_sid'] as String?;
-    final pairStatus = msg['pair_status'] as String?;
-    _log('info', 'Auth ACK: terminal_sid=$terminalSid, pair=$pairStatus');
+    // ack 的 device_sid 必须是自己请求的那台 (桌面端同款校验), 不匹配的帧忽略
+    final ackSid = msg['device_sid'] as String?;
+    if (ackSid != null && ackSid != config.deviceSid) {
+      _log('warn', 'auth_ack 的 device_sid 不匹配, 忽略: $ackSid');
+      return;
+    }
+    _log(
+      'info',
+      'Auth ACK: terminal_sid=${msg['terminal_sid']}, pair=${msg['pair_status']}',
+    );
+    _completeAuthIfMatched(msg['pair_status'] as String?);
+  }
 
-    if (pairStatus == 'matched') {
-      _authCompleter?.complete();
-    } else {
-      _authCompleter?.completeError('Pair status: $pairStatus');
+  /// 按 pair_status 推进认证等待 (auth_ack 与 pair_status_ack 共用)。
+  void _completeAuthIfMatched(String? pairStatus) {
+    final completer = _authCompleter;
+    if (completer == null || completer.isCompleted) return;
+    switch (decidePairStatus(pairStatus)) {
+      case PairStatusDecision.matched:
+        completer.complete();
+      case PairStatusDecision.waiting:
+        // 桌面端此刻不在线: 保持连接等它上线, 超时由 _doConnect 兜底
+        if (!_pairWaiting) {
+          _pairWaiting = true;
+          _log('warn', 'pair_status=waiting, 等待桌面端上线');
+        }
+      case PairStatusDecision.invalid:
+        completer.completeError(
+          RelayAuthException(
+            'PAIR_${pairStatus ?? 'missing'}',
+            '配对状态异常: ${pairStatus ?? '缺失'}',
+          ),
+        );
     }
   }
 
@@ -1123,6 +1210,12 @@ class RelayClient {
     _rpcReady = false;
     if (!_rpcReadyController.isClosed) _rpcReadyController.add(false);
     _fragBufs.clear(); // 断线后未收齐的分片作废
+    if (_handshakeRejected) {
+      // 握手已被判失败 (_rejectHandshake 关的连接): 同凭据重连无意义, 不排重连
+      _handshakeRejected = false;
+      _setState(RelayConnectionState.error);
+      return;
+    }
     if (!_intentionallyClosed) {
       _scheduleReconnect();
     } else {

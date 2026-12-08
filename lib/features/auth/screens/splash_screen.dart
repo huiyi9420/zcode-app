@@ -4,10 +4,12 @@ import 'package:go_router/go_router.dart';
 
 import '../../../../core/logging/app_logger.dart';
 import '../../../../core/network/zcode_account_api.dart';
+import '../../../../core/relay/relay_auth_error.dart';
 import '../../../../shared/entry_workspace.dart';
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
 import '../../../providers/app_providers.dart';
+import '../connect_device.dart';
 
 /// 启动页 — 黑底 + Z logo,与原生 launch_background.xml 无缝衔接。
 /// 检查 session → 连接 relay → 加载工作区 → 进入主页。
@@ -128,6 +130,19 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       await ref.read(workspaceListProvider.notifier).load();
 
       if (!mounted) return;
+
+      // 握手失败 (服务端拒绝 / 桌面端未上线 / 登录过期): load() 把异常存进
+      // 状态而不抛出 — 从状态里取出来, 带着原因转设备选择页。以前这里只看
+      // 「有没有数据」, 任何连接失败最后都显示成「暂无可用工作区」。
+      final handshake = asHandshakeFailure(
+        ref.read(workspaceListProvider).error,
+      );
+      if (handshake != null) {
+        appLog.w('[Splash] 握手失败, 转设备选择页: ${handshake.code}');
+        ref.read(devicePickerNoticeProvider.notifier).state = handshake.message;
+        context.go(AppRoutes.devicePicker);
+        return;
+      }
       setState(() => _status = '正在建立通道...');
 
       // 2) 选定入口工作区 (上次打开 / 默认) 并开它的 bridge → RPC ready

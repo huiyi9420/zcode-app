@@ -19,6 +19,7 @@ class SecureStorageService {
   static const _keyConnections = 'zcode_connections';
   static const _keyAccountJwt = 'zcode_account_jwt';
   static const _keyAccountUser = 'zcode_account_user';
+  static const _keyAccountProvider = 'zcode_account_provider';
   static const _keyLastDevice = 'zcode_last_device';
 
   /// GLM 凭据默认 base URL (国内 bigmodel.cn)
@@ -151,7 +152,11 @@ class SecureStorageService {
         appLog.w('[Storage] 账号 userInfo 解析失败, 忽略: $e');
       }
     }
-    return ZcodeAccount(jwt: jwt, userInfo: userInfo);
+    // 账号体系单独存: 设备列表按账号体系隔离, 界面要能显示「当前登录的是
+    // Z.ai 还是 BigModel」。旧版本没存这个键 → 留空串表示「未记录」,
+    // 由界面如实显示, 不冒充 Z.ai (冒充会把排查方向带偏)。
+    final provider = (await _secure.read(key: _keyAccountProvider))?.trim() ?? '';
+    return ZcodeAccount(jwt: jwt, provider: provider, userInfo: userInfo);
   }
 
   Future<void> saveAccount(ZcodeAccount account) async {
@@ -160,11 +165,13 @@ class SecureStorageService {
       key: _keyAccountUser,
       value: jsonEncode(account.userInfo),
     );
+    await _secure.write(key: _keyAccountProvider, value: account.provider);
   }
 
   Future<void> clearAccount() async {
     await _secure.delete(key: _keyAccountJwt);
     await _secure.delete(key: _keyAccountUser);
+    await _secure.delete(key: _keyAccountProvider);
   }
 
   /// 上次使用的设备信息 (设备选择页标「上次使用」用)

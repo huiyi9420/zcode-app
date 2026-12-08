@@ -282,6 +282,24 @@ void main() {
       expect(fake.store.containsKey('zcode_account_jwt'), isFalse);
     });
 
+    test('账号体系随凭据持久化: BigModel 重启后仍是 BigModel', () async {
+      // 回归: 以前 provider 不落盘, 重启后一律被当成 Z.ai。设备列表按账号体系
+      // 隔离, 界面要靠它提示「当前登录的是谁」。
+      await repo.saveAccount(
+        const ZcodeAccount(jwt: 'jwt_bm', provider: 'bigmodel'),
+      );
+      expect(fake.store['zcode_account_provider'], 'bigmodel');
+      expect((await repo.restoreAccount())!.provider, 'bigmodel');
+
+      await repo.clearAccount();
+      expect(fake.store.containsKey('zcode_account_provider'), isFalse);
+    });
+
+    test('旧存储没有 provider 键 → 留空 (界面显示未记录, 不冒充 Z.ai)', () async {
+      await fake.write(key: 'zcode_account_jwt', value: 'jwt_old');
+      expect((await storage.getAccount())!.provider, '');
+    });
+
     test('userInfo 损坏不影响登录态', () async {
       await fake.write(key: 'zcode_account_jwt', value: 'jwt_ok');
       await fake.write(key: 'zcode_account_user', value: '{not-json');

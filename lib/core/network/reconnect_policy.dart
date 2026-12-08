@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io' show WebSocketException;
 import 'dart:math';
 
+import '../relay/relay_auth_error.dart';
+
 /// 重连策略常量 (纯配置, 供 RelayClient 与单测共用)。
 class ReconnectPolicy {
   ReconnectPolicy._();
@@ -33,6 +35,10 @@ enum RelayFailureKind {
 /// - auth_ack `pair_status != matched` (unmatched/pending 等) → 凭据被拒;
 /// - WS 握手被 HTTP 401/403 拒绝 → 会话失效。
 RelayFailureKind classifyRelayFailure(Object error) {
+  // ws2 握手被服务端拒绝 / 桌面端未上线: 握手已定局, 重连只会得到同一个结果
+  if (error is RelayAuthException) {
+    return RelayFailureKind.fatal;
+  }
   final s = '$error';
   // auth_ack pair_status 非 matched: _handleAuthAck 以字符串错误完成认证
   if (error is String && s.startsWith('Pair status:')) {

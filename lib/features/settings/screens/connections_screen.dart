@@ -1,8 +1,7 @@
-/// 远程连接管理 — 已保存连接列表 + 切换 + 扫码/粘贴添加 + 重命名/删除
+/// 远程连接管理 — 当前连接 + 已保存列表切换 + 添加连接 (扫码 / 选设备) + 重命名/删除
 library;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -16,7 +15,7 @@ import '../../../shared/theme/app_router.dart';
 import '../../../shared/widgets/app_empty_state.dart';
 import '../../../shared/widgets/app_section_header.dart';
 import '../../../shared/widgets/app_tile_group.dart';
-import '../../auth/screens/scanner_screen.dart';
+import '../../auth/connect_device.dart';
 
 class ConnectionsScreen extends ConsumerStatefulWidget {
   const ConnectionsScreen({super.key});
@@ -233,114 +232,43 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
     }
   }
 
-  /// 旧链路的「粘贴连接地址添加」已退役 (桌面端 4.x 改账号认证) —
-  /// 改为引导到账号登录页 / 设备选择页。
+  /// 添加连接 (桌面端 4.x 账号链路): 扫码直连, 或登录账号后从设备列表里选。
+  /// 旧的「粘贴连接地址添加」已退役 (4.x 改账号认证)。
   Future<void> _addConnection() async {
     if (!mounted) return;
-    context.push(AppRoutes.accountLogin);
-  }
-
-  Future<void> _addConnectionLegacy() async {
-    final url = await _pickUrl();
-    if (url == null || url.isEmpty) return;
-    setState(() => _switching = true);
-    try {
-      // 旧链路已移除: 这里仅保留编译期占位, 实际走不通
-      throw UnsupportedError('旧连接链路已退役, 请使用账号登录');
-    } catch (e) {
-      appLog.w('[Connections] 添加失败: $e');
-      _snack('旧连接方式已停用，请用「账号登录」');
-    } finally {
-      if (mounted) setState(() => _switching = false);
-    }
-  }
-
-  /// 扫码 / 粘贴 二选一
-  Future<String?> _pickUrl() async {
-    final controller = TextEditingController();
-    final url = await showModalBottomSheet<String>(
+    final account = await ref.read(authRepositoryProvider).restoreAccount();
+    final signedIn = account != null && account.jwt.isNotEmpty;
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
       context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-          AppSpacing.lg,
-          0,
-          AppSpacing.lg,
-          MediaQuery.of(ctx).viewInsets.bottom + AppSpacing.lg,
-        ),
+      builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '添加远程连接',
-                    style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.qr_code_scanner_rounded),
-                  tooltip: '扫码',
-                  onPressed: () async {
-                    Navigator.pop(ctx);
-                    final result = await Navigator.of(context).push<String>(
-                      MaterialPageRoute(builder: (_) => const ScannerScreen()),
-                    );
-                    if (result != null && result.isNotEmpty && mounted) {
-                      _addConnectionWith(result);
-                    }
-                  },
-                ),
-              ],
+            ListTile(
+              leading: const Icon(Icons.qr_code_scanner_rounded),
+              title: const Text('扫码连接'),
+              subtitle: const Text('扫桌面端「远程控制」里的二维码'),
+              onTap: () {
+                Navigator.pop(ctx);
+                scanAndConnect(context, ref);
+              },
             ),
-            const SizedBox(height: AppSpacing.md),
-            TextField(
-              controller: controller,
-              maxLines: 2,
-              autocorrect: false,
-              decoration: InputDecoration(
-                labelText: '连接地址',
-                hintText: 'https://zcode.z.ai/remote/v4?sid=...',
-                prefixIcon: const Icon(Icons.link),
-                suffixIcon: IconButton(
-                  icon: const Icon(Icons.paste_rounded),
-                  onPressed: () async {
-                    final d = await Clipboard.getData('text/plain');
-                    if (d?.text != null) controller.text = d!.text!;
-                  },
-                ),
-              ),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-              style: FilledButton.styleFrom(backgroundColor: AppColors.accent),
-              child: const Text('连接'),
+            ListTile(
+              leading: const Icon(Icons.devices_rounded),
+              title: const Text('从设备列表选择'),
+              subtitle: Text(signedIn ? '当前账号名下已配对的桌面端' : '需要先登录账号'),
+              onTap: () {
+                Navigator.pop(ctx);
+                context.go(
+                  signedIn ? AppRoutes.devicePicker : AppRoutes.accountLogin,
+                );
+              },
             ),
           ],
         ),
       ),
     );
-    controller.dispose();
-    return url;
-  }
-
-  @Deprecated('旧链路已退役')
-  Future<void> _addConnectionWith(String url) async {
-    setState(() => _switching = true);
-    try {
-      throw UnsupportedError('旧连接链路已退役: 请使用账号登录');
-    } catch (e) {
-      appLog.w('[Connections] 添加失败: $e');
-      _snack('连接失败: $e');
-    } finally {
-      if (mounted) setState(() => _switching = false);
-    }
   }
 
   /// 长按: 重命名 / 删除

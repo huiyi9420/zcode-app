@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/logging/app_logger.dart';
+import '../../core/relay/relay_auth_error.dart';
+import '../../features/auth/connect_device.dart';
 import '../../features/auth/screens/login_screen.dart';
 import '../../features/auth/screens/account_login_screen.dart';
 import '../../features/auth/screens/device_picker_screen.dart';
@@ -147,7 +149,17 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
       var workspaces = ref.read(workspaceListProvider).valueOrNull;
       if (workspaces == null) {
         await ref.read(workspaceListProvider.notifier).load();
+        if (!mounted) return;
         workspaces = ref.read(workspaceListProvider).valueOrNull;
+      }
+      // 握手被拒 / 桌面端未上线 / 登录过期: 显示真实原因并给出「选择设备」
+      // 「重新登录」。以前只看有没有数据, 一律归为「暂无可用工作区」。
+      final handshake = asHandshakeFailure(
+        ref.read(workspaceListProvider).error,
+      );
+      if (handshake != null) {
+        setState(() => _error = handshake.message);
+        return;
       }
       final entry = await pickEntryWorkspace(workspaces ?? const []);
       if (!mounted) return;
@@ -219,15 +231,30 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
                       label: const Text('重试'),
                     ),
                     const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: () async {
-                        await ref.read(sessionProvider.notifier).logout();
-                        if (context.mounted) context.go(AppRoutes.login);
-                      },
-                      child: const Text(
-                        '切换账号',
-                        style: TextStyle(color: Colors.white54),
-                      ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        TextButton.icon(
+                          onPressed: () => context.go(AppRoutes.devicePicker),
+                          icon: const Icon(Icons.devices_rounded, size: 18),
+                          label: const Text(
+                            '选择设备',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            await switchAccount(ref);
+                            if (context.mounted) {
+                              context.go(AppRoutes.accountLogin);
+                            }
+                          },
+                          child: const Text(
+                            '重新登录 / 切换账号',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),

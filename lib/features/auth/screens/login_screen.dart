@@ -1,18 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
+import '../connect_device.dart';
 
-/// 登录页 — 「连接 ZCode」引导 (账号链路, 桌面端 3.16+)
+/// 登录页 — 「连接 ZCode」引导 (账号链路, 桌面端 4.x)
 ///
-/// 单一 CTA「账号登录」→ app 内 OAuth 授权 → 设备选择页 → 连接。
-/// 旧「扫码/URL + hash」链路已删除。
-class LoginScreen extends StatelessWidget {
+/// 两个入口, 都走账号凭据 (ws2 不再接受 hash 扫码):
+/// - 「账号登录」→ 选账号体系并授权 → 设备选择页 → 连接;
+/// - 「扫码连接」→ 扫桌面端「远程控制」的二维码 (未登录先授权) → 直接连那台。
+class LoginScreen extends ConsumerWidget {
   const LoginScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     return Scaffold(
       body: SafeArea(
@@ -53,12 +56,22 @@ class LoginScreen extends StatelessWidget {
 
               const SizedBox(height: AppSpacing.xl),
 
-              // 主 CTA — 唯一入口
+              // 主 CTA — 账号登录后从设备列表里选
               FilledButton.icon(
                 onPressed: () => context.go(AppRoutes.accountLogin),
                 icon: const Icon(Icons.login_rounded),
                 label: const Text('账号登录'),
                 style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+              ),
+              const SizedBox(height: AppSpacing.md),
+              // 次入口 — 扫桌面端二维码, 直接连那一台
+              OutlinedButton.icon(
+                onPressed: () => scanAndConnect(context, ref),
+                icon: const Icon(Icons.qr_code_scanner_rounded),
+                label: const Text('扫码连接'),
+                style: OutlinedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
               ),
@@ -89,9 +102,21 @@ class LoginScreen extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: AppSpacing.md),
-                    _step(context, '1', '桌面端登录 Z.ai 或 BigModel 账号, 并开启远程控制'),
-                    _step(context, '2', '点「账号登录」, 在 app 内完成同一账号授权'),
-                    _step(context, '3', '选择你的电脑设备即可连接'),
+                    _step(
+                      context,
+                      '1',
+                      '在桌面端登录 Z.ai 或 BigModel 账号, 打开「远程控制」',
+                    ),
+                    _step(
+                      context,
+                      '2',
+                      '点「账号登录」用同一个账号授权, 或点「扫码连接」直接扫桌面端的二维码',
+                    ),
+                    _step(
+                      context,
+                      '3',
+                      '桌面端与这里必须是同一个账号, 否则看不到设备',
+                    ),
                   ],
                 ),
               ),

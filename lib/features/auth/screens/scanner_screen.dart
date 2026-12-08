@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import '../../../core/network/remote_pairing_url.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 
 /// 二维码扫码页
 ///
-/// 扫描 zcode 桌面端显示的连接二维码 (内容是 /remote/v3?sid=... URL),
-/// 扫到后返回 URL 字符串给登录页。
+/// 扫描 zcode 桌面端「远程控制」显示的二维码 (内容是 /remote/v4?sid=... 连接地址),
+/// 扫到后把 URL 字符串返回给调用方 (connect_device.scanAndConnect 负责后续)。
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({super.key});
 
@@ -58,16 +59,12 @@ class _ScannerScreenState extends State<ScannerScreen> {
     final value = barcodes.first.rawValue;
     if (value == null || value.isEmpty) return;
 
-    // zcode 连接地址: 域名校验严格, 参数校验放宽 —— 桌面端不同版本参数集
-    // 不一致 (旧版 sid+hash+mid; 3.16+ 部分入口只给 sid+mid, hash 由服务端
-    // 换取)。旧实现对 hash 硬性要求, 扫 3.16+ 桌面端二维码会静默无反应,
-    // 用户侧即「扫码无法配对, 提示缺少 hash」。
-    if (!value.contains('zcode.z.ai')) return;
-    // 至少要有会话标识 (sid 或整段 remote URL) 才算连接地址
-    final hasSessionId = value.contains('sid=') || value.contains('/remote/');
-    if (!hasSessionId || !value.contains('mid=')) {
-      // 不是 zcode 连接二维码: 给出可操作提示而非静默忽略
-      _showHint('这不是 ZCode 连接二维码，请扫桌面端「远程连接」里的码');
+    // 桌面端 4.x 二维码: /remote/v4?sid=&mid=&name=&app_version= — 没有 hash。
+    // 解析规则集中在 parseRemotePairingUrl; 这里只负责把不可用的码变成一句
+    // 可操作的提示 (旧版 v3+hash / 缺参数 / 不是连接码), 不再静默忽略。
+    final result = parseRemotePairingUrl(value);
+    if (!result.ok) {
+      _showHint(result.message);
       return;
     }
 
@@ -126,7 +123,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
                     borderRadius: BorderRadius.circular(24),
                   ),
                   child: const Text(
-                    '将 ZCode 桌面端的二维码对准框内',
+                    '将 ZCode 桌面端「远程控制」里的二维码对准框内',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: AppTextSizes.bodyMd,
