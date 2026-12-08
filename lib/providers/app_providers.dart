@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+
 import 'package:connectivity_plus/connectivity_plus.dart' as connectivity_plus;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import 'package:logger/logger.dart';
 import '../core/logging/app_logger.dart';
 import '../core/network/zcode_api_client.dart';
 import '../core/notifications/notification_service.dart';
+import '../core/network/zcode_account_api.dart';
 import '../core/relay/relay_client.dart';
 import '../core/relay/relay_protocol.dart';
 import '../core/services/device_info_service.dart';
@@ -48,6 +51,7 @@ final networkInfoProvider =
     StreamProvider<List<connectivity_plus.ConnectivityResult>>((ref) async* {
       final connectivity = connectivity_plus.Connectivity();
       var wasOffline = false;
+      List<connectivity_plus.ConnectivityResult>? lastResults;
       yield* connectivity.onConnectivityChanged.map((results) {
         final logger = ref.read(loggerProvider);
         final offline = results.contains(
@@ -58,7 +62,21 @@ final networkInfoProvider =
         } else if (wasOffline) {
           wasOffline = false;
           logger.i('[Network] 网络已恢复: $results');
+          // 网络恢复 → 清退避并立即重连 (此前被动等退避阶梯, 用户体感「等半天」)
+          unawaited(ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value());
         }
+        // 在线状态下接口切换 (wifi↔蜂窝) 也探活一次, 半开连接不等 30s 心跳
+        final prev = lastResults;
+        if (!offline && prev != null && prev != results) {
+          final hadOnline = prev.any(
+            (r) => r != connectivity_plus.ConnectivityResult.none,
+          );
+          if (hadOnline) {
+            logger.i('[Network] 接口切换: $lastResults → $results');
+            unawaited(ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value());
+          }
+        }
+        lastResults = results;
         return results;
       });
     });
@@ -190,12 +208,16 @@ final relayClientProvider = Provider<RelayClient?>((ref) {
       if (session == null || !session.isValid) return null;
 
       final logger = ref.read(loggerProvider);
-      final config = RelayConfig(
-        wsUrl: 'wss://zcode.z.ai/ws?mid=${session.mid}',
+      // 账号链路 (桌面端 3.16+/4.x): ws2 + JWT 换短时票
+      final config = RelayConfig.forAccount(
         deviceSid: session.deviceSid,
-        passHash: session.passHash,
-        cookie: session.cookie,
+        mid: session.mid,
         deviceName: session.deviceName,
+        appVersion: session.appVersion,
+        jwtProvider: () async =>
+            (await ref.read(secureStorageProvider).getAccount())?.jwt,
+        terminalTokenFetcher: (jwt) async =>
+            (await ZcodeAccountApi().issueTerminalToken(jwtOverride: jwt)).token,
       );
 
       final client = RelayClient(
@@ -240,7 +262,12 @@ final relayConnectionStateProvider = StreamProvider<RelayConnectionState>((
 final keepAliveProvider = Provider<bool>((ref) {
   final client = ref.watch(relayClientProvider);
   if (client != null) {
-    NotificationService.startKeepAlive();
+    if (Platform.isIOS) {
+      // iOS 无前台保活对应物; 登录成功是请求通知权限的合适上下文 (HIG)。
+      NotificationService.requestIOSPermissions();
+    } else {
+      NotificationService.startKeepAlive();
+    }
   } else {
     NotificationService.stopKeepAlive();
   }
@@ -337,8 +364,30 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
     state = const AsyncValue.loading();
     try {
       final resp = await _repo!.bootstrap();
-      final workspaces = Workspace.parseList(resp);
+      var workspaces = Workspace.parseList(resp);
       final tasks = Workspace.parseTasks(resp);
+
+      // 空列表诊断 + 兜底: 4.0 桌面端 bootstrap 形状可能已变 (旧版只给
+      // 会话工作区 → 过滤后为空)。先把响应骨架打进日志, 再尝试 readTree。
+      if (workspaces.isEmpty) {
+        final result = resp['result'];
+        appLog.w(
+          '[Workspace] bootstrap 空列表 — respKeys=${resp.keys.toList()}, '
+          'resultType=${result.runtimeType}, '
+          'resultKeys=${result is Map ? result.keys.toList() : '-'}',
+        );
+        // 先试 workspace-list-request (与 bootstrap 同构的数据层请求)
+        try {
+          final extra = await _repo!.refresh();
+          workspaces = Workspace.parseList(extra);
+          appLog.w(
+            '[Workspace] workspace-list-request 兜底: ${workspaces.length} 个工作区',
+          );
+        } catch (e) {
+          appLog.w('[Workspace] workspace-list-request 兜底失败: $e');
+        }
+      }
+
       _ref.read(allTasksProvider.notifier).state = tasks;
       state = AsyncValue.data(workspaces);
       appLog.i(

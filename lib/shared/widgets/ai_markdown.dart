@@ -79,6 +79,11 @@ class _AiMarkdownState extends State<AiMarkdown> {
   InlineCodeStyle? _inline;
   bool? _minimal;
 
+  /// colorScheme 指纹 — 缓存键必须包含它: 仅 brightness 相同 (如两套深色
+  /// 主题切换, 或跟随系统时系统主题微调) 时 outlineVariant 等取自
+  /// colorScheme 的颜色仍会变, 漏掉就会渲染残留 (真机深浅切换问题根因之一)。
+  ColorScheme? _scheme;
+
   GptMarkdownThemeData? _gptTheme;
   GptMarkdownStyleSheet? _sheet;
   TextStyle? _resolvedBody;
@@ -86,6 +91,7 @@ class _AiMarkdownState extends State<AiMarkdown> {
   void _ensureStyles(ThemeData theme) {
     if (_gptTheme != null &&
         theme.brightness == _brightness &&
+        theme.colorScheme == _scheme &&
         widget.ink == _ink &&
         widget.codeBg == _codeBg &&
         widget.bodyStyle == _body &&
@@ -108,6 +114,7 @@ class _AiMarkdownState extends State<AiMarkdown> {
     final borderColor = theme.colorScheme.outlineVariant.withValues(alpha: 0.4);
 
     _brightness = theme.brightness;
+    _scheme = theme.colorScheme;
     _ink = ink;
     _codeBg = codeBg;
     _body = widget.bodyStyle;

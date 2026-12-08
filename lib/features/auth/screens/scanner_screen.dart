@@ -26,6 +26,30 @@ class _ScannerScreenState extends State<ScannerScreen> {
     super.dispose();
   }
 
+  String? _lastHint;
+  DateTime _lastHintAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 非目标二维码的可操作提示 (节流 3 秒, 避免每帧弹一次)
+  void _showHint(String message) {
+    final now = DateTime.now();
+    if (message == _lastHint &&
+        now.difference(_lastHintAt) < const Duration(seconds: 3)) {
+      return;
+    }
+    _lastHint = message;
+    _lastHintAt = now;
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 3),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
   void _onDetect(BarcodeCapture capture) {
     if (_detected) return;
     final barcodes = capture.barcodes;
@@ -34,12 +58,16 @@ class _ScannerScreenState extends State<ScannerScreen> {
     final value = barcodes.first.rawValue;
     if (value == null || value.isEmpty) return;
 
-    // 只接受 zcode 连接地址 (含 sid + hash + mid)
-    if (!value.contains('zcode.z.ai') ||
-        !value.contains('sid=') ||
-        !value.contains('hash=') ||
-        !value.contains('mid=')) {
-      // 不是 zcode 二维码, 忽略继续扫
+    // zcode 连接地址: 域名校验严格, 参数校验放宽 —— 桌面端不同版本参数集
+    // 不一致 (旧版 sid+hash+mid; 3.16+ 部分入口只给 sid+mid, hash 由服务端
+    // 换取)。旧实现对 hash 硬性要求, 扫 3.16+ 桌面端二维码会静默无反应,
+    // 用户侧即「扫码无法配对, 提示缺少 hash」。
+    if (!value.contains('zcode.z.ai')) return;
+    // 至少要有会话标识 (sid 或整段 remote URL) 才算连接地址
+    final hasSessionId = value.contains('sid=') || value.contains('/remote/');
+    if (!hasSessionId || !value.contains('mid=')) {
+      // 不是 zcode 连接二维码: 给出可操作提示而非静默忽略
+      _showHint('这不是 ZCode 连接二维码，请扫桌面端「远程连接」里的码');
       return;
     }
 

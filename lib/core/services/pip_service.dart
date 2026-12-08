@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
@@ -353,7 +354,9 @@ PipOverlayAction? decodePipAction(dynamic raw) {
 // ================================================================
 
 /// flutter_overlay_window 薄封装: 所有调用吞异常并落日志,
-/// 保证非 Android / 测试环境 / 插件异常时不炸调用方。
+/// 保证测试环境 / 插件异常时不炸调用方。
+/// 插件仅 Android 有原生实现, 非 Android 入口处直接 no-op
+/// (不依赖 MissingPluginException 兜底, 也避免每次调用刷警告日志)。
 class PipService {
   const PipService();
 
@@ -361,6 +364,7 @@ class PipService {
 
   /// 悬浮窗权限是否已授予
   Future<bool> isPermissionGranted() async {
+    if (!Platform.isAndroid) return false;
     try {
       return await FlutterOverlayWindow.isPermissionGranted();
     } catch (e) {
@@ -371,6 +375,7 @@ class PipService {
 
   /// 跳系统设置申请"显示在其他应用上层"权限
   Future<void> requestPermission() async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.requestPermission();
     } catch (e) {
@@ -380,6 +385,7 @@ class PipService {
 
   /// 悬浮窗是否已打开 (幂等保护用)
   Future<bool> isActive() async {
+    if (!Platform.isAndroid) return false;
     try {
       return await FlutterOverlayWindow.isActive();
     } catch (e) {
@@ -399,6 +405,7 @@ class PipService {
     int startX = 24,
     int startY = 120,
   }) async {
+    if (!Platform.isAndroid) return;
     await FlutterOverlayWindow.showOverlay(
       width: widthPx,
       height: heightPx,
@@ -414,6 +421,7 @@ class PipService {
 
   /// 关闭悬浮窗
   Future<void> close() async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.closeOverlay();
     } catch (e) {
@@ -423,6 +431,7 @@ class PipService {
 
   /// 调整窗口尺寸 (行数设置变化时; enableDrag 保持关, 正文手势不被原生拖动抢)
   Future<void> resize(int widthPx, int heightPx) async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.resizeOverlay(widthPx, heightPx, false);
     } catch (e) {
@@ -434,6 +443,7 @@ class PipService {
   /// 零通道往返 = 官方例子的丝滑路径), 松手关掉 (正文手势不被原生拖动抢)。
   /// 走本地补丁的 setDragEnabled 通道 — 只翻标志, 不 relayout。
   Future<void> setNativeDrag(bool enabled) async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.setDragEnabled(enabled);
     } catch (e) {
@@ -443,6 +453,7 @@ class PipService {
 
   /// 查询悬浮窗当前位置 (拖动手柄累积位移的基准)
   Future<OverlayPosition?> getOverlayPosition() async {
+    if (!Platform.isAndroid) return null;
     try {
       return await FlutterOverlayWindow.getOverlayPosition();
     } catch (e) {
@@ -453,6 +464,7 @@ class PipService {
 
   /// 移动悬浮窗到绝对位置 (标题栏拖动)
   Future<void> moveOverlay(OverlayPosition position) async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.moveOverlay(position);
     } catch (e) {
@@ -463,6 +475,7 @@ class PipService {
   /// 推送数据到对端引擎 (主 App → 悬浮窗, 走原生 Java 转发器; JSON 字符串)。
   /// 注意: 主 App 侧严禁绑定 messenger 通道 handler (会抢掉原生转发器槽位)。
   Future<void> send(String json) async {
+    if (!Platform.isAndroid) return;
     try {
       await FlutterOverlayWindow.shareData(json);
     } catch (e) {
@@ -503,6 +516,7 @@ class PipService {
 
   /// app/pip 通道: 把主 App 提到前台 (悬浮窗 home 钮跳回会话, 原生侧已实现)
   Future<bool> bringToForeground() async {
+    if (!Platform.isAndroid) return false;
     try {
       return await _pipChannel.invokeMethod<bool>('bringToForeground') ?? false;
     } on PlatformException catch (e) {
@@ -517,6 +531,7 @@ class PipService {
   /// app/pip 通道: 把主 App 退到后台 (聊天页开小窗后自动退 — 用户开小窗就是
   /// 为了在其他 app 上用; 原生侧 moveTaskToBack)
   Future<bool> moveToBackground() async {
+    if (!Platform.isAndroid) return false;
     try {
       return await _pipChannel.invokeMethod<bool>('moveTaskToBack') ?? false;
     } on PlatformException catch (e) {

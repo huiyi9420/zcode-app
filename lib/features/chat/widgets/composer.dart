@@ -776,18 +776,18 @@ class ContextLengthIndicator extends StatelessWidget {
                 color: has ? barColor : trackColor,
               ),
             ),
-            if (has) ...[
-              const SizedBox(width: 5),
-              Text(
-                _fmt(u.input),
-                style: TextStyle(
-                  fontSize: AppTextSizes.caption,
-                  fontFamily: kMonoFont,
-                  color: theme.colorScheme.onSurfaceVariant,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
+            // 无数据时也显示 '--' 占位 — iOS 岛延伸胶囊里空轨道不可读,
+            // 及时反馈「已选中会话但尚无用量」; Android 胶囊同步受益
+            const SizedBox(width: 5),
+            Text(
+              has ? _fmt(u.input) : '--',
+              style: TextStyle(
+                fontSize: AppTextSizes.caption,
+                fontFamily: kMonoFont,
+                color: theme.colorScheme.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
-            ],
+            ),
           ],
         ),
       ),

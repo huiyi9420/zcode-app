@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../core/logging/app_logger.dart';
 import '../../../core/relay/relay_events.dart';
 import '../../../core/relay/relay_protocol.dart';
+import '../../../core/services/live_activity_service.dart';
 import '../../../core/services/update_service.dart';
 import '../../../data/models/glm_quota.dart' as glm;
 import '../../../data/models/workspace.dart';
@@ -40,6 +41,7 @@ import '../widgets/plan_list.dart';
 import '../widgets/tool_activity.dart';
 import '../widgets/work_history.dart';
 import '../widgets/composer.dart';
+import '../widgets/usage_detail_sheet.dart';
 import '../widgets/question_sheet.dart';
 import '../widgets/execution_trace.dart';
 import '../widgets/running_works.dart';
@@ -801,19 +803,55 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       _hadPendingQuestion = hasQ;
     });
 
+    // iOS 状态栏带能量条数据源
+    final ctxInput = state.tokenUsage?.input ?? 0;
+    final ctxMax = state.tokenUsage?.max ?? 0;
+    final quotaPct =
+        ref.watch(glmQuotaProvider).valueOrNull?.fiveHourTier?.utilization ?? 0;
+    // iOS: 灵动岛双模监视 — 空闲=用量摘要, 任务运行中=任务名+最新流式输出
+    // (Android no-op; 服务内部按值去重 + 0.9s 节流)
+    if (Platform.isIOS) {
+      var progress = '';
+      for (final m in state.messages.reversed) {
+        if (m.role == 'assistant') {
+          progress = m.content;
+          break;
+        }
+      }
+      if (progress.length > 160) {
+        progress = progress.substring(progress.length - 160);
+      }
+      final taskId = widget.chatRef.taskId;
+      final taskRoute =
+          '${AppRoutes.chat}?workspace=${Uri.encodeComponent(widget.workspacePath)}'
+          '${taskId != null ? '&task=$taskId' : ''}';
+      unawaited(
+        LiveActivityService.syncTask(
+          // 任务名优先用会话标题 (服务端 meta.title), 兜底工作区名 —
+          // 原用 widget.title(工作区名) 导致岛/锁屏显示的不是会话内容 (真机验收发现)
+          taskName: (state.sessionTitle?.trim().isNotEmpty ?? false)
+              ? state.sessionTitle!.trim()
+              : widget.title,
+          progressText: progress.trim(),
+          isRunning: state.isResponding,
+          taskRoute: taskRoute,
+          usage: state.tokenUsage,
+          quota: ref.watch(glmQuotaProvider).valueOrNull,
+        ),
+      );
+    }
     return Scaffold(
       extendBodyBehindAppBar: true,
       // 三段式悬浮胶囊 Header: [返回=抽屉] [标题+状态行] [更多]
       appBar: ChatFloatingHeader(
         title: widget.title,
-        // 上下文环移入中间胶囊 (新对话还没有内容时不显示)
-        contextIndicator: state.messages.isNotEmpty
-            ? ContextLengthIndicator(
-                usage: state.tokenUsage,
-                onCompact: () =>
-                    ref.read(chatProvider(widget.chatRef).notifier).compact(),
-              )
-            : null,
+        // 上下文环常驻 (无数据 '--' 占位) — iOS 岛延伸胶囊随进会话即现,
+        // Android 中间胶囊同步受益; 点击详情仍由 indicator 自身 onTap 承担
+        contextIndicator: ContextLengthIndicator(
+          usage: state.tokenUsage,
+          onCompact: () =>
+              ref.read(chatProvider(widget.chatRef).notifier).compact(),
+        ),
         // 状态行: 常驻用量统计 (AI 工作中状态在消息流里已有体现)
         // 点击 → 用量详情底部表
         usagePill: UsagePill(
@@ -845,6 +883,31 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
           );
         },
         onOpenSettings: () => context.push(AppRoutes.settings),
+        // iOS: 状态栏带能量条数据 (围绕硬件灵动岛: 左=上下文, 右=套餐余量)
+        islandGauge: Platform.isIOS
+            ? IslandGaugeData(
+                ctxRatio: ctxMax > 0 ? ctxInput / ctxMax : 0,
+                ctxText: ctxInput > 0
+                    ? LiveActivityService.formatTokens(ctxInput)
+                    : '--',
+                quotaRatio: quotaPct / 100,
+                quotaText: quotaPct.toStringAsFixed(0) == '0'
+                    ? '0%'
+                    : '${quotaPct.toStringAsFixed(quotaPct < 10 ? 1 : 0)}%',
+              )
+            : null,
+        // iOS: 灵动岛承载用量后, App 内完整明细的唯一入口 (Android 不传, 头部胶囊已可点)
+        onOpenUsage: Platform.isIOS
+            ? () => UsageDetailSheet.show(
+                  context,
+                  tokenUsage: state.tokenUsage,
+                  quotaAsync: ref.read(glmQuotaProvider),
+                  onRefresh: () =>
+                      ref.read(glmQuotaProvider.notifier).refresh(),
+                  onCompact: () =>
+                      ref.read(chatProvider(widget.chatRef).notifier).compact(),
+                )
+            : null,
       ),
       // 内容可穿过顶部: 无占位块, 消息列表从 y=0 起滚, 从三枚胶囊的空隙
       // 与毛玻璃后穿过; 顶部渐变把穿过内容淡出 (胶囊由 appBar 层盖在渐变上)。
@@ -866,7 +929,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               if (connState == RelayConnectionState.error) {
                 return Padding(
                   padding: EdgeInsets.only(
-                    top: MediaQuery.of(context).padding.top + 64,
+                    top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                   ),
                   child: Container(
                     width: double.infinity,
@@ -931,7 +994,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               };
               return Padding(
                 padding: EdgeInsets.only(
-                  top: MediaQuery.of(context).padding.top + 64,
+                  top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                 ),
                 child: Container(
                   width: double.infinity,
@@ -961,7 +1024,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               if (state.error != null)
                 Padding(
                   padding: EdgeInsets.only(
-                    top: MediaQuery.of(context).padding.top + 64,
+                    top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                   ),
                   child: ErrorBanner(
                     message: state.error!,
@@ -975,7 +1038,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               if (state.pendingPlan != null)
                 Padding(
                   padding: EdgeInsets.only(
-                    top: MediaQuery.of(context).padding.top + 64,
+                    top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                   ),
                   child: PlanApprovalCard(
                     planText: state.pendingPlan!,
@@ -1006,7 +1069,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                           // 已有缓存内容时的同步指示条 (断连恢复/刷新中)
                           if (state.isLoadingHistory)
                             Positioned(
-                              top: MediaQuery.of(context).padding.top + 64,
+                              top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                               left: 0,
                               right: 0,
                               child: LinearProgressIndicator(
@@ -1154,7 +1217,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                 // 内容可穿过顶部: 面板下移到胶囊栏之下
                 if (state.plan.isNotEmpty)
                   Positioned(
-                    top: MediaQuery.of(context).padding.top + 64,
+                    top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
                     left: 0,
                     right: 0,
                     child: PlanList(
@@ -1230,12 +1293,27 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
           _buildInputArea(theme),
         ],
       ),
+          // iOS HIG: 灵动岛/状态栏区域必须完全干净 — 实底遮到安全区下沿。
+          // (渐变从中段起才够不透明, 消息会从岛两侧透出; Android 状态栏矮
+          // 无此问题, 保持全渐变穿透设计不变。)
+          if (Platform.isIOS)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: MediaQuery.of(context).padding.top + AppSpacing.sm,
+              child: IgnorePointer(
+                child: ColoredBox(
+                  color: Theme.of(context).scaffoldBackgroundColor,
+                ),
+              ),
+            ),
           // 顶部渐变: 穿过胶囊区的内容淡出到背景色 (IgnorePointer 放行点击)
           Positioned(
             top: 0,
             left: 0,
             right: 0,
-            height: MediaQuery.of(context).padding.top + 76,
+            height: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight + 12,
             child: IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -1263,7 +1341,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     final shimmerColor = theme.colorScheme.surfaceContainerHighest;
     // 内容可穿过顶部: 骨架从胶囊栏下开始
     final topInset =
-        AppSpacing.sm + MediaQuery.of(context).padding.top + 64;
+        AppSpacing.sm + MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight;
     return Padding(
       padding: EdgeInsets.fromLTRB(AppSpacing.md, topInset, AppSpacing.md, 0),
       child: Column(
@@ -1353,7 +1431,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     final (greeting, sub) = _greetingForNow();
     // 内容可穿过顶部: 空态垂直居中时避开胶囊栏
     return Padding(
-      padding: EdgeInsets.only(top: MediaQuery.of(context).padding.top + 64),
+      padding: EdgeInsets.only(top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight),
       child: Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,

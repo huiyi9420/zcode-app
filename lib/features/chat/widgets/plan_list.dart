@@ -4,6 +4,11 @@ import '../../../providers/chat_provider.dart';
 import 'chat_helpers.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 
+/// 计划列表行专用密度常量 (比通用 AppSpacing 更紧凑的列表密度, 语义化命名)
+const double _kPlanRowVGap = 1; // 行间距
+const double _kPlanRowVPad = 3; // 行上下内边距
+const double _kPlanRowHGap = 6; // 行内水平间距 (序号/图标/标题之间, 面板头部同密度)
+
 class ErrorBanner extends StatelessWidget {
   final String message;
   final ThemeData theme;
@@ -85,6 +90,91 @@ class PlanListState extends State<PlanList>
     with SingleTickerProviderStateMixin {
   bool _expanded = false;
 
+  /// 每行定位锚点 (自动滚动跟随时定位当前步骤行)
+  final _rowKeys = <int, GlobalKey>{};
+
+  /// 上一次当前步骤索引 — 跨 build 检测步骤推进, 滚动跟随只在变化时触发
+  int _lastCurrentIndex = -1;
+
+  /// 展开动画进行中 — 结束时 (AnimatedSize.onEnd) 基于最终布局补一次滚动,
+  /// 避免动画中途布局导致的停靠位置偏差
+  bool _expanding = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 打开会话时任务已在运行 → 直接展开 (首帧无展开动画, 走直接滚动)
+    _expanded = _isActive(widget);
+  }
+
+  @override
+  void didUpdateWidget(PlanList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 任务运行中自动展开: 静止 → 活跃的瞬间展开面板;
+    // 运行中用户手动收起后不再强制重开, 下一轮运行再自动展开
+    final wasActive = _isActive(oldWidget);
+    final isActive = _isActive(widget);
+    if (isActive && !wasActive) {
+      _lastCurrentIndex = -1; // 新一轮运行重新锚定当前步骤
+      // 已展开时不能置 _expanding — AnimatedSize 尺寸无变化不播动画,
+      // onEnd 永不触发, _expanding 会永久卡 true, 后续滚动跟随全部失效
+      if (!_expanded) {
+        _expanded = true;
+        _expanding = true; // 等展开动画结束再滚动跟随
+      }
+    }
+  }
+
+  /// 当前步骤索引: 进行中优先, 否则第一个待办; 全部完成返回 -1
+  int _currentIndex(List<PlanItem> plan) {
+    for (var i = 0; i < plan.length; i++) {
+      if (plan[i].status == TodoStatus.inProgress) return i;
+    }
+    for (var i = 0; i < plan.length; i++) {
+      if (plan[i].status == TodoStatus.pending) return i;
+    }
+    return -1;
+  }
+
+  /// 面板是否"活跃": AI 正在回话, 或存在进行中步骤
+  bool _isActive(PlanList w) =>
+      w.isResponding || w.plan.any((p) => p.status == TodoStatus.inProgress);
+
+  void _toggle() {
+    setState(() {
+      _expanded = !_expanded;
+      _expanding = _expanded; // 展开 → 等动画结束再滚; 收起 → 取消待滚动
+      if (_expanded) _lastCurrentIndex = -1; // 手动展开同样定位当前步骤
+    });
+  }
+
+  /// 展开态下当前步骤推进 → 列表自动滚动跟随 (进行中项保持在视野中央)。
+  /// 展开动画进行中只记录索引, 等 onEnd 再滚 (基于最终布局, 停靠精确);
+  /// 面板已稳定时下一帧直接滚。
+  void _followCurrentStep(List<PlanItem> plan) {
+    if (!_expanded) return;
+    final idx = _currentIndex(plan);
+    if (idx < 0 || idx == _lastCurrentIndex) return;
+    _lastCurrentIndex = idx;
+    if (_expanding) return;
+    _scrollToRow(idx);
+  }
+
+  /// 滚动到指定步骤行 (postFrame: 等本帧布局完成后再读行锚点)
+  void _scrollToRow(int idx) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _rowKeys[idx]?.currentContext;
+      if (ctx == null) return;
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.5,
+        duration: AppDur.base,
+        curve: AppEase.out,
+      );
+    });
+  }
+
   /// 当前进行的任务文字 (inProgress 优先, 否则最近 pending, 否则全部完成)
   String _currentTaskText(List<PlanItem> plan) {
     final inProgress = plan.firstWhere(
@@ -114,6 +204,16 @@ class PlanListState extends State<PlanList>
     final isActive =
         widget.isResponding ||
         plan.any((p) => p.status == TodoStatus.inProgress);
+    // 全部完成且 AI 未在回话 → 完成态 (头部绿色全环 + "已全部完成")
+    final isAllDone =
+        total > 0 && completed == total && !widget.isResponding;
+    // 当前步骤序号 (1 起); 全部完成时 _currentIndex 返回 -1 → 显示末步,
+    // 避免 "第 0/N 步" (AI 收尾回话中步骤已全绿的过渡态)
+    final currentIdx = _currentIndex(plan);
+    final currentStep = currentIdx < 0 ? total : currentIdx + 1;
+
+    // 当前步骤推进 → 挂滚动跟随 (展开态下)
+    _followCurrentStep(plan);
 
     return Container(
       margin: const EdgeInsets.fromLTRB(
@@ -139,7 +239,7 @@ class PlanListState extends State<PlanList>
         children: [
           // 头部: 小圆圈进度 + 当前任务 + 折叠箭头 (单行)
           InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
+            onTap: _toggle,
             child: Padding(
               padding: const EdgeInsets.symmetric(
                 horizontal: AppSpacing.sm + 2,
@@ -147,7 +247,7 @@ class PlanListState extends State<PlanList>
               ),
               child: Row(
                 children: [
-                  // 小圆圈进度条
+                  // 小圆圈进度条 (完成态 = 全环绿色)
                   SizedBox(
                     width: 12,
                     height: 12,
@@ -170,32 +270,43 @@ class PlanListState extends State<PlanList>
                       ],
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: _kPlanRowHGap),
                   Text(
                     '$completed/$total',
                     style: TextStyle(
                       fontSize: AppTextSizes.label,
                       fontWeight: FontWeight.w600,
-                      color: theme.colorScheme.onSurface,
+                      color: isAllDone
+                          ? AppColors.success
+                          : theme.colorScheme.onSurface,
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  // 收起时: 当前任务文字 (单行省略)
+                  const SizedBox(width: _kPlanRowHGap),
+                  // 收起时: 当前任务文字 (单行省略); 展开时改显 "第 N/M 步"
+                  // (任务名已在列表行内, 头部不再重复); 完成态显示"已全部完成"
                   Expanded(
                     child: Text(
-                      _currentTaskText(plan),
+                      isAllDone
+                          ? '已全部完成'
+                          : _expanded
+                          ? '第 $currentStep/$total 步'
+                          : _currentTaskText(plan),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: AppTextSizes.caption,
-                        color: theme.colorScheme.onSurfaceVariant,
+                        color: isAllDone
+                            ? AppColors.success
+                            : isActive
+                            ? AppColors.accent
+                            : theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
                   const SizedBox(width: 4),
                   AnimatedRotation(
                     turns: _expanded ? 0.25 : 0,
-                    duration: const Duration(milliseconds: 150),
+                    duration: AppDur.fast,
                     child: Icon(
                       Icons.chevron_right_rounded,
                       size: 18,
@@ -206,11 +317,17 @@ class PlanListState extends State<PlanList>
               ),
             ),
           ),
-          // 展开后: 任务列表 (可滚动, 防止过长)
+          // 展开后: 任务列表 (可滚动, 防止过长; 当前步骤自动滚动跟随)
           Flexible(
             child: AnimatedSize(
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeInOut,
+              duration: AppDur.base,
+              curve: AppEase.inOut,
+              // 展开动画结束 → 基于最终布局补滚动跟随 (收起动画结束则忽略)
+              onEnd: () {
+                if (!_expanding || !_expanded || !mounted) return;
+                _expanding = false;
+                _scrollToRow(_currentIndex(widget.plan));
+              },
               child: _expanded
                   ? ListView.builder(
                       shrinkWrap: true,
@@ -220,8 +337,12 @@ class PlanListState extends State<PlanList>
                         right: AppSpacing.sm,
                       ),
                       itemCount: plan.length,
-                      itemBuilder: (ctx, i) =>
-                          PlanRow(item: plan[i], theme: theme),
+                      itemBuilder: (ctx, i) => PlanRow(
+                        key: _rowKeys.putIfAbsent(i, () => GlobalKey()),
+                        index: i,
+                        item: plan[i],
+                        theme: theme,
+                      ),
                     )
                   : const SizedBox.shrink(),
             ),
@@ -232,12 +353,22 @@ class PlanListState extends State<PlanList>
   }
 }
 
-/// 计划单行 (状态图标 + 标题)
+/// 计划单行 (序号 + 状态图标 + 标题)
+///
+/// 三态可视区分: 完成 = 绿色对勾 + 划线变淡; 进行中 = 强调色实心点 +
+/// 强调色容器底 + 左侧强调竖条 + 加粗 (当前步骤高亮);
+/// 待办 = 灰色空心点。序号呼应「第几步/共几步」。
 class PlanRow extends StatelessWidget {
+  final int index;
   final PlanItem item;
   final ThemeData theme;
 
-  const PlanRow({required this.item, required this.theme});
+  const PlanRow({
+    super.key,
+    required this.index,
+    required this.item,
+    required this.theme,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -258,19 +389,54 @@ class PlanRow extends StatelessWidget {
         TextDecoration.none,
       ),
     };
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 2),
+    final isCurrent = item.status == TodoStatus.inProgress;
+    return Container(
+      // 测试定位当前步骤高亮行
+      key: isCurrent ? const ValueKey('planRowActive') : null,
+      margin: const EdgeInsets.symmetric(vertical: _kPlanRowVGap),
+      padding: const EdgeInsets.symmetric(
+        vertical: _kPlanRowVPad,
+        horizontal: AppSpacing.xs,
+      ),
+      decoration: BoxDecoration(
+        color: isCurrent ? AppColors.accentContainer : null,
+        borderRadius: BorderRadius.circular(AppRadius.xs),
+        border: isCurrent
+            ? const Border(
+                left: BorderSide(color: AppColors.accent, width: 2),
+              )
+            : null,
+      ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // 步骤序号 (等宽右对齐, 弱化; 进行中时强调色)
+          SizedBox(
+            width: AppSpacing.lg,
+            child: Text(
+              '${index + 1}',
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: AppTextSizes.caption,
+                fontFamily: kMonoFont,
+                color: isCurrent
+                    ? AppColors.accent
+                    : theme.colorScheme.onSurfaceVariant.withValues(
+                        alpha: 0.7,
+                      ),
+              ),
+            ),
+          ),
+          const SizedBox(width: _kPlanRowHGap),
           Icon(icon, size: 15, color: color),
-          const SizedBox(width: 6),
+          const SizedBox(width: _kPlanRowHGap),
           Expanded(
             child: Text(
               item.title,
               style: TextStyle(
                 fontSize: AppTextSizes.label,
                 height: 1.35,
+                fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
                 color: item.status == TodoStatus.completed
                     ? theme.colorScheme.onSurfaceVariant
                     : theme.colorScheme.onSurface,

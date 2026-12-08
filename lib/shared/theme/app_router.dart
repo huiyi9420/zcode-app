@@ -4,6 +4,9 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/logging/app_logger.dart';
 import '../../features/auth/screens/login_screen.dart';
+import '../../features/auth/screens/account_login_screen.dart';
+import '../../features/auth/screens/device_picker_screen.dart';
+import '../../features/chat/screens/usage_page.dart';
 import '../../features/auth/screens/splash_screen.dart';
 import '../../features/chat/screens/chat_screen.dart';
 import '../../features/chat/screens/file_preview_screen.dart';
@@ -11,6 +14,7 @@ import '../../features/settings/screens/settings_screen.dart';
 import '../../providers/app_providers.dart';
 import '../../shared/theme/app_design_tokens.dart';
 import '../../shared/entry_workspace.dart';
+import '../../shared/widgets/in_app_browser_screen.dart';
 
 /// 路由名称
 class AppRoutes {
@@ -22,6 +26,14 @@ class AppRoutes {
   static const String chat = '/chat';
   static const String settings = '/settings';
   static const String filePreview = '/file-preview';
+  static const String usage = '/usage';
+
+  /// 账号登录 (桌面端 3.16+/4.x)
+  static const String accountLogin = '/account-login';
+
+  /// 设备选择 (账号登录成功后)
+  static const String devicePicker = '/device-picker';
+  static const String browser = '/browser';
 }
 
 /// GoRouter 配置
@@ -53,6 +65,18 @@ final goRouterProvider = GoRouter(
       },
     ),
     GoRoute(
+      path: AppRoutes.accountLogin,
+      builder: (context, state) => const AccountLoginScreen(),
+    ),
+    GoRoute(
+      path: AppRoutes.devicePicker,
+      builder: (context, state) => const DevicePickerScreen(),
+    ),
+    GoRoute(
+      path: AppRoutes.usage,
+      builder: (context, state) => const UsagePage(),
+    ),
+    GoRoute(
       path: AppRoutes.filePreview,
       builder: (context, state) {
         final q = state.uri.queryParameters;
@@ -62,6 +86,13 @@ final goRouterProvider = GoRouter(
           line: int.tryParse(q['line'] ?? ''),
         );
       },
+    ),
+    GoRoute(
+      path: AppRoutes.browser,
+      builder: (context, state) => InAppBrowserScreen(
+        // url 必填; 缺失/非法时浏览器页内显示错误态
+        initialUrl: state.uri.queryParameters['url'] ?? '',
+      ),
     ),
   ],
   errorBuilder: (context, state) => Scaffold(
@@ -137,7 +168,6 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Scaffold(
       backgroundColor: AppColors.darkBg,
       body: Center(

@@ -13,7 +13,8 @@ class DeviceInfoService {
   static Map<String, dynamic>? _cached;
 
   /// app 版本 (与 pubspec 保持同步; 桌面端可能展示)
-  static const appVersion = '1.1.0';
+  /// ⚠️ 发版时必须同步递增 — 写死会向桌面端上报过期版本号
+  static const appVersion = '1.2.0';
 
   /// 设备信息只取一次 (型号/系统版本不变), updatedAt 每次刷新
   static Future<Map<String, dynamic>> build() async {

@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../data/models/saved_connection.dart';
+import '../../data/models/zcode_account.dart';
 import '../../data/models/zcode_session.dart';
 import '../logging/app_logger.dart';
 import '../services/glm_quota_service.dart';
@@ -16,6 +17,9 @@ class SecureStorageService {
   static const _keyDeviceId = 'zcode_device_id';
   static const _keyGlmCredential = 'glm_credential';
   static const _keyConnections = 'zcode_connections';
+  static const _keyAccountJwt = 'zcode_account_jwt';
+  static const _keyAccountUser = 'zcode_account_user';
+  static const _keyLastDevice = 'zcode_last_device';
 
   /// GLM 凭据默认 base URL (国内 bigmodel.cn)
   static const defaultGlmBaseUrl = 'https://open.bigmodel.cn/api/paas/v4';
@@ -128,6 +132,59 @@ class SecureStorageService {
   Future<void> clearGlmCredential() async {
     await _secure.delete(key: _keyGlmCredential);
   }
+
+  // ── 账号登录 (桌面端 3.16+/4.x OAuth) ──────────────────
+
+  /// 读取账号凭据; 未登录或数据损坏返回 null
+  Future<ZcodeAccount?> getAccount() async {
+    final jwt = await _secure.read(key: _keyAccountJwt);
+    if (jwt == null || jwt.isEmpty) return null;
+    var userInfo = const <String, dynamic>{};
+    final userJson = await _secure.read(key: _keyAccountUser);
+    if (userJson != null) {
+      try {
+        final decoded = jsonDecode(userJson);
+        if (decoded is Map) {
+          userInfo = Map<String, dynamic>.from(decoded);
+        }
+      } catch (e) {
+        appLog.w('[Storage] 账号 userInfo 解析失败, 忽略: $e');
+      }
+    }
+    return ZcodeAccount(jwt: jwt, userInfo: userInfo);
+  }
+
+  Future<void> saveAccount(ZcodeAccount account) async {
+    await _secure.write(key: _keyAccountJwt, value: account.jwt);
+    await _secure.write(
+      key: _keyAccountUser,
+      value: jsonEncode(account.userInfo),
+    );
+  }
+
+  Future<void> clearAccount() async {
+    await _secure.delete(key: _keyAccountJwt);
+    await _secure.delete(key: _keyAccountUser);
+  }
+
+  /// 上次使用的设备信息 (设备选择页标「上次使用」用)
+  /// 存整套 {deviceSid, deviceMid, deviceName, appVersion} — 契约同上游。
+  Future<Map<String, dynamic>?> getLastDevice() async {
+    final raw = await _secure.read(key: _keyLastDevice);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (e) {
+      appLog.w('[Storage] lastDevice 解析失败, 忽略: $e');
+      return null;
+    }
+  }
+
+  Future<void> saveLastDevice(Map<String, dynamic> device) =>
+      _secure.write(key: _keyLastDevice, value: jsonEncode(device));
+
+  Future<void> clearLastDevice() => _secure.delete(key: _keyLastDevice);
 }
 
 /// 偏好设置存储
@@ -154,4 +211,5 @@ class PreferencesService {
   bool get organizeByWorkspace => _prefs.getBool('organizeByWorkspace') ?? true;
 
   set organizeByWorkspace(bool v) => _prefs.setBool('organizeByWorkspace', v);
+
 }

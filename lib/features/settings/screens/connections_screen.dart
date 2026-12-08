@@ -233,20 +233,23 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
     }
   }
 
+  /// 旧链路的「粘贴连接地址添加」已退役 (桌面端 4.x 改账号认证) —
+  /// 改为引导到账号登录页 / 设备选择页。
   Future<void> _addConnection() async {
+    if (!mounted) return;
+    context.push(AppRoutes.accountLogin);
+  }
+
+  Future<void> _addConnectionLegacy() async {
     final url = await _pickUrl();
     if (url == null || url.isEmpty) return;
     setState(() => _switching = true);
     try {
-      final authRepo = ref.read(authRepositoryProvider);
-      final session = await authRepo.loginFromUrl(url);
-      await authRepo.saveSession(session);
-      await registerLogin(ref, url, session);
-      await ref.read(sessionProvider.notifier).loginWithSession(session);
-      if (mounted) context.go(AppRoutes.splash);
+      // 旧链路已移除: 这里仅保留编译期占位, 实际走不通
+      throw UnsupportedError('旧连接链路已退役, 请使用账号登录');
     } catch (e) {
       appLog.w('[Connections] 添加失败: $e');
-      _snack('连接失败: $e');
+      _snack('旧连接方式已停用，请用「账号登录」');
     } finally {
       if (mounted) setState(() => _switching = false);
     }
@@ -327,15 +330,11 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
     return url;
   }
 
+  @Deprecated('旧链路已退役')
   Future<void> _addConnectionWith(String url) async {
     setState(() => _switching = true);
     try {
-      final authRepo = ref.read(authRepositoryProvider);
-      final session = await authRepo.loginFromUrl(url);
-      await authRepo.saveSession(session);
-      await registerLogin(ref, url, session);
-      await ref.read(sessionProvider.notifier).loginWithSession(session);
-      if (mounted) context.go(AppRoutes.splash);
+      throw UnsupportedError('旧连接链路已退役: 请使用账号登录');
     } catch (e) {
       appLog.w('[Connections] 添加失败: $e');
       _snack('连接失败: $e');

@@ -1,0 +1,85 @@
+# AGENTS.md
+
+给 ZCode 智能体的项目导览。深度架构文档见 `CLAUDE.md` 与 `docs/`，本文件记录当前状态、iOS 打包目标与 CLAUDE.md 未覆盖/已过时的事实。
+
+## 项目是什么
+
+`zcode_app`：ZCode（智谱 AI 编程助手 zcode.z.ai）的 Flutter 移动**瘦客户端**。通过逆向工程的 WebSocket + 二进制 RPC Relay 协议，把命令转发到在线的桌面 Host 进程并渲染流式结果。克隆自 `github.com/by-yitong/zcode-app`（MIT），用户在本地以中文提交持续开发。**版本规则（用户定，2026-10-07）：从 1.0.0 起用三段语义化版本（主.次.修订），不带 `+构建号` 后缀；每次打包迭代先递增 pubspec.yaml 的 version（1.0.0 → 1.0.1 → 1.1.0…），保证各版本并存可回滚。**
+
+## 当前主线任务：打 iOS 未签名 IPA（TrollStore/越狱安装）
+
+- 目标设备 iOS 17.0，通过巨魔(TrollStore)或越狱安装**未签名** IPA，不上架商店。
+- 用户说的「基于 iOS 16 SDK 构建」实际落点是 **deployment target（MinimumOSVersion）= 16.0**：本机 Xcode 27.0 只有 iOS 27 SDK，用新 SDK + 低 deployment target 构建的包在 iOS 17.0 上可正常安装运行；装老 Xcode 14 拿 iOS 16 SDK 既无必要也不兼容当前 macOS。不要往「降级 Xcode」方向走。
+- 未签名 IPA 路线：**一律用 `tool/build_tipa.sh`**（读 pubspec 语义化版本 → 显示名 `ZCode <ver>`、双 target bundle id 注入 `ai.zcode.zcodeapp.v<ver_下划线化>`（扩展 `.widgets` 联动；脚本校验版本必须是三段式并拒绝 `+build` 旧格式）→ `flutter build ios --no-codesign --release`（镜像 env 内置）→ 校验产物 id/名称 → 归档 `dist/zcode-<ver>.tipa`，同名自动加 `-HHMM` 保留历史）。**版本隔离安装**：bundle id 按版本唯一 → TrollStore 各版本并存互不覆盖，随时装旧包回滚对比；代价是各副本数据容器独立（登录/设置不共享）。**打包迭代纪律：先递增 pubspec 版本号再跑脚本。** 需要 entitlements 时用 ldid 注入（TrollStore 支持提权）。产物后缀用 `.tipa`（TrollStore 约定），内容与 .ipa 相同。
+
+### iOS 前置状态（2026-10-06 勘察）
+
+| 项                | 状态                                                                                                                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ios/` 目录        | **已生成并配置**（deployment target **16.1**（Live Activities 要求）、BundleID 按版本注入（当前 `ai.zcode.zcodeapp.v1_0_0`）、相机/相册权限、图标、**ZcodeWidgets 扩展 target**（灵动岛 Live Activity）、`NSSupportsLiveActivities` + `zcode://` URL scheme，2026-10-07） |
+| Flutter SDK      | **已安装**：`/Users/zhaolulu/development/flutter`（3.44.2 stable，revision c9a6c484 与 `.metadata` 锁定一致，2026-10-06 装）。尚未加入 shell PATH                                                                                                  |
+| Xcode 27.0       | ✓（iOS 27 SDK）                                                                                                                                                                                                                   |
+| CocoaPods 1.17.0 | ✓                                                                                                                                                                                                                               |
+| 模拟器 runtime      | iOS 16.4 / 17.4 可用于兼容性实测                                                                                                                                                                                                        |
+
+### iOS 已知坑
+
+- **`flutter_overlay_window` 是 Android-only 插件**（且走 `third_party/flutter_overlay_window` 本地补丁，`dependency_overrides` 生效）。它在 `main.dart`、`pip_service.dart`、`notification_service.dart`、`chat_screen.dart` 等核心链路被直接 import——iOS 上**能编译**（Dart 侧平台无关），但画中画/悬浮窗相关调用运行时是 no-op 或抛 MissingPluginException。只有 `main.dart`、`display_service.dart`、`chat_screen.dart` 有 `Platform.isAndroid` 门控，`pip_*`/notification 链路未完全门控，接入 iOS 后先补门控再实测。
+- `mobile_scanner`（扫码登录）需要 Info.plist 加 `NSCameraUsageDescription`；`image_picker` 需相册权限描述。缺了会编译通过但启动崩溃。
+- `flutter_foreground_task` iOS 侧能力受限，勿假设后台行为与 Android 一致。
+- `flutter_launcher_icons` 当前 `ios: false`；要生成 iOS 图标需临时开 `ios: true` 再 `dart run flutter_launcher_icons`。（2026-10-06 已开 `ios: true` 并生成过）
+- **file_picker 已本地 vendor**（`dependency_overrides` → `third_party/file_picker`，同版本 10.3.10）：其 iOS 侧依赖 GitHub 上的 DKImagePickerController，而本机直连 GitHub TLS 握手必失败（xcodebuild resolve 报 Empty reply），传递依赖一并 vendored 到 `third_party/ios/`。删掉这个 override 前先确认 GitHub 可达。
+- **模拟器机型与 runtime 配对**：iPhone-17 等新机型 create 到 iOS 17.4 runtime 会报 `Incompatible device (code 403)`，验证 iOS 17.x 用 **iPhone-15**。`simctl privacy grant notifications` 在本机 Xcode 上不支持（Operation not permitted）。
+- **通知权限弹窗会盖住首屏**：`DarwinInitializationSettings` 默认请求权限，模拟器冷启动截图只能看到系统弹窗；判定启动是否完整看统一日志 `[App] 启动完成`（`xcrun simctl spawn <udid> log show --predicate 'processImagePath CONTAINS "Runner"'`）。
+
+## 灵动岛 Live Activities 架构（2026-10-07，双模）
+
+- **双模设计**：前台（App 内）＝ ChatFloatingHeader 的**岛延伸胶囊**围绕灵动岛显示上下文占用+套餐用量（纯黑 `_GlassPill` 贴岛下沿上探 10px，`iosIslandRow=24`+`iosBarHeight=44`，`effectiveBarHeight=68` 供占位/渐变引用）——因为拥有者前台时系统隐藏其 Live Activity；后台＝ Live Activity 承载。
+- **后台 Live Activity 双态**：空闲＝用量摘要（紧凑态环+百分比）；**任务运行中＝任务监视**（紧凑态运行点+任务名；长按展开＝任务名+最新流式输出尾部 3 行实时刷新+双窗口进度条）。内容模型 `ZcodeUsageAttributes.ContentState`：taskName/progressText/isRunning/deepLink/contextRatio/contextText/fiveHourPct/weeklyPct，**同时编译进 Runner 和 ZcodeWidgets**。
+- **链路**：ChatScreen（iOS）→ `LiveActivityService.syncTask`（0.9s 节流 + 按值去重；progressText 取最后一条 assistant 消息尾 160 字符）→ `ios/Runner/LiveActivityBridge.swift`（ActivityKit **16.1 老 API**：`request(attributes:contentState:)`/`update(using:)`/`end(using:)`——16.2 的 `ActivityContent` 在 16.1 编不过）→ `ios/ZcodeWidgets/` SwiftUI 渲染。
+- **深链**：`widgetURL(state.deepLink)`（动态随 update 变化）→ AppDelegate `zcode://` 转发 → `LiveActivityService.onOpenUrl` → main 解析：`zcode://usage`→用量页；`zcode://open/chat?workspace=..&task=..`→对应会话页直达。「更多」菜单另有「用量详情」入口。
+- **模拟器坑**：iOS 17.4 runtime 的灵动岛不渲染 Live Activity（活动注册成功但岛空）——**17.5 runtime 正常**（紧凑态两代设计均已视觉确认）。拥有者前台时岛隐藏自身活动（正常行为）。
+- **验证岛渲染**：`flutter build ios --simulator --debug --dart-define=DEMO_LIVE_ACTIVITY=true` 装 17.5 模拟器 → 启动 4s 后 demo（任务态）自动创建，进度文本每 2.2s 推进一行（模拟流式输出）→ 切后台（`simctl launch <udid> com.apple.Preferences`）→ 截图或 `simctl io recordVideo` 录像。release/tipa 无 demo。
+- **pbxproj 手术教训**：对象 ID 必须恰好 **24 位 hex**（位数不对 Xcode 静默丢弃引用，xcodeproj gem 报「unknown UUID discarded」可用来诊断）；Widget 扩展 Embed 阶段 `dstPath=""`+`dstSubfolderSpec=13`（dstPath 写 "PlugIns" 会双层嵌套）；扩展配置 `GENERATE_INFOPLIST_FILE=YES`（=NO 时 CFBundleIdentifier 不注入→「not prefixed」校验失败）。**⚠️ 本机 `plutil -extract <key> json <file>` 会把结果写回输入文件（raw 格式不会）——读 plist 一律用 python plistlib**。
+
+## 常用命令
+
+```bash
+flutter pub get
+flutter analyze          # flutter_lints；third_party/** 已在 analysis_options.yaml 排除
+flutter test             # 全量
+flutter test test/<file> # 单文件
+dart run flutter_launcher_icons
+```
+
+Flutter 装好后建议放 PATH 并同步更新本文件。
+
+## 架构（速览，细节看 CLAUDE.md）
+
+```
+UI (features/*/screens) → Riverpod 手写 providers → Repositories → RelayClient(WS) + SecureStorage
+```
+
+- Riverpod 2.x **纯手写**，无 codegen；`freezed`/`json_serializable`/`riverpod_generator` 声明了但未启用，模型是手写纯 Dart。
+- `lib/core/relay/`（relay_client / rpc_codec）是心脏：4 步 HMAC 握手 + 自描述二进制 RPC 帧。**改协议代码前先读 `docs/API协议规格.md`（及新增的 v4-API协议规格.md / v4-wire-format.md），改完用 `tool/relay_probe.dart` 等探针实测并回写文档。**
+
+## CLAUDE.md 已过时的点（以本文件与代码为准）
+
+- `tool/probe25.dart` 已不存在；现行探针是 `relay_probe.dart`、`dump_index_frames.dart`、`extract_history_pair.dart`、`proto_report.dart`、`show_plugin_rpc.dart`。
+- `lib/features/` 现为 `agent / auth / chat / git / search / settings`（无 workspace、skills 目录，新增了 agent 与 git 业务域——git 工具页走独立 RPC 通道，参数需数组包裹，见 git log a168821）。
+- 文档树新增 `docs/v4-*` 与 `docs/网页端逆向.md`，协议可能在向 v4 演进。
+
+## 硬约束（摘自 CLAUDE.md，仍然成立）
+
+- 登录依赖用户从桌面端导入**实时** `/remote/v3` URL（Cookie 30 分钟过期，无法长期缓存复用）。
+- 无 REST API：所有业务操作走 WS + RPC。不要假设 `ZcodeApiClient` 的 REST 端点可用。
+- 桌面 Host 必须在线；APP 用独立 device_sid，否则会踢掉桌面端。
+- `tool/session*.json`、`tool/captures/` 含真实凭据，已 gitignore，**严禁提交**。
+
+## UI 规矩（写任何 UI 前读 `docs/ui-style-guide.md`）
+
+1. 禁止内联魔法数——用 `AppSpacing`/`AppRadius`/`AppTextSizes`/`AppTouch`（`lib/shared/theme/app_design_tokens.dart`）。
+2. 动画只动 `transform`/`opacity`；时长用 `AppDur`，曲线用 `AppEase`，禁止裸 `Curves.ease`。
+3. 状态色走 `AppColors` + `*Container` 变体，禁止内联 hex。
+
+**git 纪律（用户明确要求，2026-10-06）**：本仓库是上游 `by-yitong/zcode-app` 的克隆，**未经用户明确授权一律不 commit / push**——改动只留工作区，交付物是构建产物（`build/ipa/Runner.tipa`）。用户计划真机测试通过后 fork 一份再提交、发布 iOS 版；届时提交信息用中文（`feat:/fix:/chore:` 前缀 + 破折号要点，对齐原仓库 git log 风格）。

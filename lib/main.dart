@@ -10,6 +10,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'core/logging/app_logger.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/services/display_service.dart';
+import 'core/services/island_metrics.dart';
+import 'core/services/live_activity_service.dart';
 import 'core/services/pip_service.dart';
 import 'data/models/workspace.dart';
 import 'providers/app_providers.dart';
@@ -55,6 +57,22 @@ void main() async {
   // 通知: 初始化 + 点击通知的深链路由 (goRouterProvider 是全局 GoRouter 实例)
   await NotificationService.init();
   NotificationService.onNavigate = goRouterProvider.go;
+  // 灵动岛 Live Activity (iOS): 初始化 + 点击深链
+  // zcode://usage → 用量页; zcode://open<path>?query → 对应路由 (任务会话直达)
+  LiveActivityService.onOpenUrl = (url) {
+    if (url.startsWith('zcode://usage')) {
+      goRouterProvider.go(AppRoutes.usage);
+      return;
+    }
+    const prefix = 'zcode://open';
+    if (url.startsWith(prefix)) {
+      final path = url.substring(prefix.length);
+      if (path.startsWith('/')) goRouterProvider.go(path);
+    }
+  };
+  LiveActivityService.init();
+  // 灵动岛几何: 取机型标识一次 (18 Pro 系岛宽 94.67 vs 14Pro~17 的 125.33)
+  unawaited(IslandMetricsService.init());
 
   // 恢复原生屏幕常亮标志 (仿 pipLines 恢复模式; 仅 Android 生效)
   unawaited(DisplayService.setKeepScreenOn(initialKeepScreenOn));

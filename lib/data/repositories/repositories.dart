@@ -5,6 +5,7 @@ import '../../core/relay/relay_client.dart';
 import '../../core/relay/relay_events.dart';
 import '../../core/storage/secure_storage.dart';
 import '../../data/models/saved_connection.dart';
+import '../../data/models/zcode_account.dart';
 import '../../data/models/zcode_session.dart';
 
 /// 认证 Repository
@@ -17,62 +18,22 @@ class AuthRepository {
     return _storage.getSession();
   }
 
-  /// 从 zcode 连接地址登录 (自动获取 Cookie, 无需用户手动输入)
-  ///
-  /// 流程:
-  /// 1. 解析 URL 参数 (sid/hash/mid/name)
-  /// 2. HTTP GET 连接地址 → 服务器 Set-Cookie 自动返回 acw_tc 等
-  /// 3. 组装 ZcodeSession
-  ///
-  /// URL 格式:
-  /// https://zcode.z.ai/remote/v3?sid=d_xxx&hash=xxx&mid=xxx&name=xxx
-  ///
-  /// 抛出 [ArgumentError] 如果 URL 缺少必要参数。
-  /// 抛出 [Exception] 如果 HTTP 请求失败或没拿到 cookie。
-  Future<ZcodeSession> loginFromUrl(String urlString) async {
-    final uri = Uri.parse(urlString);
-    final params = uri.queryParameters;
+  Future<void> saveSession(ZcodeSession session) =>
+      _storage.saveSession(session);
 
-    // 不打印完整 URL — query 里有 sid/hash 等敏感参数
-    appLog.i('[Auth] 开始登录: host=${uri.host}');
+  Future<void> clearSession() => _storage.clearSession();
 
-    final sid = params['sid'];
-    final hashEncoded = params['hash'];
-    final mid = params['mid'];
+  // ── 账号登录 (桌面端 3.16+/4.x OAuth) ──────────────────
 
-    if (sid == null || sid.isEmpty) {
-      appLog.w('[Auth] URL 缺少 sid 参数');
-      throw ArgumentError('URL 缺少 sid 参数');
-    }
-    if (hashEncoded == null || hashEncoded.isEmpty) {
-      appLog.w('[Auth] URL 缺少 hash 参数');
-      throw ArgumentError('URL 缺少 hash 参数');
-    }
-    if (mid == null || mid.isEmpty) {
-      appLog.w('[Auth] URL 缺少 mid 参数');
-      throw ArgumentError('URL 缺少 mid 参数');
-    }
+  /// 恢复已存储的账号凭据 (未登录返回 null)
+  Future<ZcodeAccount?> restoreAccount() => _storage.getAccount();
 
-    // hash 是 URL encode 的, 需要 decode
-    final hashDecoded = Uri.decodeComponent(hashEncoded);
-    final name = params['name'] ?? 'mobile-browser';
+  /// 持久化账号凭据 (OAuth 换票成功后调用)
+  Future<void> saveAccount(ZcodeAccount account) =>
+      _storage.saveAccount(account);
 
-    // HTTP GET 连接地址, 服务器自动返回 cookie
-    final cookie = await _fetchCookie(urlString);
-    if (cookie.isEmpty) {
-      appLog.w('[Auth] 服务器未返回 Cookie, 连接地址可能已失效');
-      throw Exception('服务器未返回 Cookie, 请检查连接地址是否有效');
-    }
-    appLog.i('[Auth] 登录成功: 拿到 ${cookie.split('; ').length} 个 cookie 字段');
-
-    return ZcodeSession(
-      mid: mid,
-      deviceSid: sid,
-      passHash: hashDecoded,
-      cookie: cookie,
-      deviceName: name,
-    );
-  }
+  /// 清除账号凭据 (退出账号登录)
+  Future<void> clearAccount() => _storage.clearAccount();
 
   /// HTTP GET 拿 Set-Cookie (acw_tc 等)
   ///
@@ -98,10 +59,6 @@ class AuthRepository {
     } finally {
       client.close(force: true);
     }
-  }
-
-  Future<void> saveSession(ZcodeSession session) async {
-    await _storage.saveSession(session);
   }
 
   Future<void> logout() async {
@@ -148,10 +105,11 @@ class AuthRepository {
     await _storage.saveConnections(conns);
   }
 
-  /// 切换到已保存的连接: 重新走 loginFromUrl (取新 Cookie, 规避过期)。
-  /// 目标桌面端需在线, 否则抛错。
+  /// 旧链路的「切换连接」已随扫码/hash 认证一并退役 (桌面端 4.x) —
+  /// 现在换设备走账号链路的设备选择页 (AppRoutes.devicePicker)。
+  @Deprecated('4.x 改用账号链路: 请走设备选择页')
   Future<ZcodeSession> reconnect(SavedConnection conn) async {
-    return loginFromUrl(conn.loginUrl);
+    throw UnsupportedError('旧连接链路已退役, 请在设备选择页切换设备');
   }
 }
 

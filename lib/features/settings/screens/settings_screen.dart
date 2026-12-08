@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/relay/relay_protocol.dart';
 import '../../../core/feedback/notification_sound.dart';
@@ -13,6 +12,7 @@ import '../../../core/storage/secure_storage.dart';
 import '../../../providers/app_providers.dart';
 import '../../../providers/pip_providers.dart';
 import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../../../shared/widgets/update_dialog.dart';
 import '../../agent/screens/cap_pages.dart';
 import '../../agent/widgets/caps_page_chrome.dart';
@@ -26,6 +26,9 @@ import 'remote_settings_screen.dart';
 /// - 底部独立操作卡 (断开连接): 黑字 + logout 图标, 无箭头, 乐观执行 + 撤销
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
+
+  /// iPad 宽屏下内容区最大宽度 (手机窄屏自然收缩, 卡片不横向拉伸)
+  static const double maxContentWidth = 720;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -63,306 +66,325 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       value: CapsPageHeader.overlayStyle(context),
       child: Scaffold(
         appBar: const CapsPageHeader(title: '设置', plain: true),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(
-            AppSpacing.lg,
-            AppSpacing.xs,
-            AppSpacing.lg,
-            AppSpacing.xxl,
-          ),
-          children: [
-            // 用户卡 — 头像 + 设备名/SID + 连接状态; 整卡点击 → 远程连接管理
-            _SettingsCard(
-              child: InkWell(
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const ConnectionsScreen()),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(AppSpacing.md),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+        // iPad 宽屏: 列表居中限宽, 分组卡片不横向拉伸破相 (手机窄屏自然收缩)
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: SettingsScreen.maxContentWidth,
+            ),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.lg,
+                AppSpacing.xs,
+                AppSpacing.lg,
+                AppSpacing.xxl,
+              ),
+              children: [
+                // 用户卡 — 头像 + 设备名/SID + 连接状态; 整卡点击 → 远程连接管理
+                _SettingsCard(
+                  child: InkWell(
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const ConnectionsScreen(),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(AppSpacing.md),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: const BoxDecoration(
-                              color: AppColors.accent,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.person_outline,
-                              color: Colors.white,
-                              size: 22,
-                            ),
+                          Row(
+                            children: [
+                              Container(
+                                width: 44,
+                                height: 44,
+                                decoration: const BoxDecoration(
+                                  color: AppColors.accent,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.person_outline,
+                                  color: Colors.white,
+                                  size: 22,
+                                ),
+                              ),
+                              const SizedBox(width: AppSpacing.md),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      userName,
+                                      style: theme.textTheme.titleMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                    Text(
+                                      'SID · $deviceId',
+                                      style: AppText.mono(
+                                        context,
+                                        size: AppTextSizes.monoXs,
+                                        color:
+                                            theme.colorScheme.onSurfaceVariant,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Icon(
+                                Icons.chevron_right,
+                                size: 20,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: AppSpacing.md),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                          const SizedBox(height: AppSpacing.md),
+                          // 连接状态 pill (mono)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: AppSpacing.sm,
+                              vertical: AppSpacing.xs,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(AppRadius.sm),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  userName,
-                                  style: theme.textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
+                                Icon(
+                                  Icons.cloud_done_outlined,
+                                  size: 14,
+                                  color: connectionAsync.maybeWhen(
+                                    data: (s) => s == RelayConnectionState.ready
+                                        ? AppColors.success
+                                        : AppColors.warning,
+                                    orElse: () => AppColors.warning,
                                   ),
                                 ),
+                                const SizedBox(width: AppSpacing.xs),
                                 Text(
-                                  'SID · $deviceId',
+                                  connectionAsync.maybeWhen(
+                                    data: (state) {
+                                      final s = state;
+                                      return switch (s) {
+                                        RelayConnectionState.ready =>
+                                          '已连接到 ZCode',
+                                        RelayConnectionState.connecting =>
+                                          '正在连接...',
+                                        RelayConnectionState.reconnecting =>
+                                          '正在重连...',
+                                        RelayConnectionState.disconnected =>
+                                          '未连接',
+                                        _ => '—',
+                                      };
+                                    },
+                                    orElse: () => '—',
+                                  ),
                                   style: AppText.mono(
                                     context,
                                     size: AppTextSizes.monoXs,
                                     color: theme.colorScheme.onSurfaceVariant,
                                   ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ],
                             ),
                           ),
-                          Icon(
-                            Icons.chevron_right,
-                            size: 20,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                          // GLM 用量已下线 (用量见聊天页顶部 UsagePill), 仅保留「通用 · GLM 配置」
                         ],
                       ),
-                      const SizedBox(height: AppSpacing.md),
-                      // 连接状态 pill (mono)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: AppSpacing.sm,
-                          vertical: AppSpacing.xs,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(AppRadius.sm),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.cloud_done_outlined,
-                              size: 14,
-                              color: connectionAsync.maybeWhen(
-                                data: (s) => s == RelayConnectionState.ready
-                                    ? AppColors.success
-                                    : AppColors.warning,
-                                orElse: () => AppColors.warning,
-                              ),
+                    ),
+                  ),
+                ),
+
+                _sectionLabel(context, 'Agent 能力'),
+                _SettingsCard(
+                  child: Column(
+                    children: [
+                      _SettingsRow(
+                        icon: Icons.auto_awesome_outlined,
+                        title: '技能',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => SkillsPage(
+                              onNewSkill: () {
+                                Navigator.of(context).popUntil(
+                                  (r) => r.isFirst || r is! MaterialPageRoute,
+                                );
+                              },
                             ),
-                            const SizedBox(width: AppSpacing.xs),
-                            Text(
-                              connectionAsync.maybeWhen(
-                                data: (state) {
-                                  final s = state;
-                                  return switch (s) {
-                                    RelayConnectionState.ready =>
-                                      '已连接到 ZCode',
-                                    RelayConnectionState.connecting =>
-                                      '正在连接...',
-                                    RelayConnectionState.reconnecting =>
-                                      '正在重连...',
-                                    RelayConnectionState.disconnected =>
-                                      '未连接',
-                                    _ => '—',
-                                  };
-                                },
-                                orElse: () => '—',
-                              ),
-                              style: AppText.mono(
-                                context,
-                                size: AppTextSizes.monoXs,
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
-            // GLM 用量已下线 (用量见聊天页顶部 UsagePill), 仅保留「通用 · GLM 配置」
+                      _SettingsRow(
+                        icon: Icons.smart_toy_outlined,
+                        title: '子智能体',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const SubagentsPage(),
+                          ),
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.dns_outlined,
+                        title: 'MCP',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const McpPage()),
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.terminal_outlined,
+                        title: '命令',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const CommandsPage(),
+                          ),
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.webhook_outlined,
+                        title: '钩子',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const HooksPage()),
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.extension_outlined,
+                        title: '插件',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const PluginsPage(),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
-              ),
-            ),
 
-            _sectionLabel(context, 'Agent 能力'),
-            _SettingsCard(
-              child: Column(
-                children: [
-                  _SettingsRow(
-                    icon: Icons.auto_awesome_outlined,
-                    title: '技能',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => SkillsPage(
-                          onNewSkill: () {
-                            Navigator.of(context).popUntil(
-                              (r) => r.isFirst || r is! MaterialPageRoute,
-                            );
-                          },
+                _sectionLabel(context, '通用'),
+                _SettingsCard(
+                  child: Column(
+                    children: [
+                      _SettingsRow(
+                        icon: Icons.dark_mode_outlined,
+                        title: '主题',
+                        value: themeModeLabel(ref.watch(themeModeProvider)),
+                        onTap: () => _showThemePicker(context, ref),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.picture_in_picture_alt_outlined,
+                        title: '悬浮窗行数',
+                        value: '${ref.watch(pipLinesProvider)} 行',
+                        onTap: () => _showPipLinesPicker(context, ref),
+                      ),
+                      // 后台自动打开小窗 (悬浮窗 v2): 切后台且有进行中会话时自动
+                      // 弹出; 无悬浮窗权限静默跳过只落日志, 不打扰
+                      _SettingsRow(
+                        icon: Icons.add_to_home_screen_outlined,
+                        title: '后台自动打开小窗',
+                        subtitle: '切到其他应用时自动弹出悬浮窗 (需有进行中会话)',
+                        trailing: Switch(
+                          value: ref.watch(pipAutoOpenProvider),
+                          onChanged: (v) => _applyPipAutoOpen(ref, v),
                         ),
                       ),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.smart_toy_outlined,
-                    title: '子智能体',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const SubagentsPage()),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.dns_outlined,
-                    title: 'MCP',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const McpPage()),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.terminal_outlined,
-                    title: '命令',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const CommandsPage()),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.webhook_outlined,
-                    title: '钩子',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const HooksPage()),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.extension_outlined,
-                    title: '插件',
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const PluginsPage()),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            _sectionLabel(context, '通用'),
-            _SettingsCard(
-              child: Column(
-                children: [
-                  _SettingsRow(
-                    icon: Icons.dark_mode_outlined,
-                    title: '主题',
-                    value: themeModeLabel(ref.watch(themeModeProvider)),
-                    onTap: () => _showThemePicker(context, ref),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.picture_in_picture_alt_outlined,
-                    title: '悬浮窗行数',
-                    value: '${ref.watch(pipLinesProvider)} 行',
-                    onTap: () => _showPipLinesPicker(context, ref),
-                  ),
-                  // 后台自动打开小窗 (悬浮窗 v2): 切后台且有进行中会话时自动
-                  // 弹出; 无悬浮窗权限静默跳过只落日志, 不打扰
-                  _SettingsRow(
-                    icon: Icons.add_to_home_screen_outlined,
-                    title: '后台自动打开小窗',
-                    subtitle: '切到其他应用时自动弹出悬浮窗 (需有进行中会话)',
-                    trailing: Switch(
-                      value: ref.watch(pipAutoOpenProvider),
-                      onChanged: (v) => _applyPipAutoOpen(ref, v),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.brightness_high_outlined,
-                    title: '屏幕常亮',
-                    trailing: Switch(
-                      value: ref.watch(keepScreenOnProvider),
-                      onChanged: (v) => _applyKeepScreenOn(ref, v),
-                    ),
-                  ),
-                  // 任务事件提示音 (对齐桌面端): 完成/AI 提问/权限请求各响一声
-                  _SettingsRow(
-                    icon: Icons.music_note_outlined,
-                    title: '提示音',
-                    subtitle: '任务完成/AI 提问/权限请求时响铃',
-                    trailing: Switch(
-                      value: ref.watch(soundOnProvider),
-                      onChanged: (v) => _applySoundOn(ref, v),
-                    ),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.settings_remote_outlined,
-                    title: '远程设置',
-                    onTap: () {
-                      final ws =
-                          ref.read(workspaceListProvider).valueOrNull ?? [];
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => RemoteSettingsScreen(
-                            workspacePath: ws.isNotEmpty
-                                ? ws.first.workspacePath
-                                : '',
-                          ),
+                      _SettingsRow(
+                        icon: Icons.brightness_high_outlined,
+                        title: '屏幕常亮',
+                        trailing: Switch(
+                          value: ref.watch(keepScreenOnProvider),
+                          onChanged: (v) => _applyKeepScreenOn(ref, v),
                         ),
-                      );
-                    },
+                      ),
+                      // 任务事件提示音 (对齐桌面端): 完成/AI 提问/权限请求各响一声
+                      _SettingsRow(
+                        icon: Icons.music_note_outlined,
+                        title: '提示音',
+                        subtitle: '任务完成/AI 提问/权限请求时响铃',
+                        trailing: Switch(
+                          value: ref.watch(soundOnProvider),
+                          onChanged: (v) => _applySoundOn(ref, v),
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.settings_remote_outlined,
+                        title: '远程设置',
+                        onTap: () {
+                          final ws =
+                              ref.read(workspaceListProvider).valueOrNull ?? [];
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => RemoteSettingsScreen(
+                                workspacePath: ws.isNotEmpty
+                                    ? ws.first.workspacePath
+                                    : '',
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      _SettingsRow(
+                        icon: Icons.key_outlined,
+                        title: 'GLM 配置',
+                        value:
+                            (ref.watch(glmCredentialProvider)?.isValid ?? false)
+                            ? '已配置'
+                            : '未配置',
+                        onTap: () => _showGlmCredentialEditor(context, ref),
+                      ),
+                    ],
                   ),
-                  _SettingsRow(
-                    icon: Icons.key_outlined,
-                    title: 'GLM 配置',
-                    value: (ref.watch(glmCredentialProvider)?.isValid ?? false)
-                        ? '已配置'
-                        : '未配置',
-                    onTap: () => _showGlmCredentialEditor(context, ref),
-                  ),
-                ],
-              ),
-            ),
+                ),
 
-            _sectionLabel(context, '关于'),
-            _SettingsCard(
-              child: Column(
-                children: [
-                  FutureBuilder<String>(
-                    future: UpdateService.localVersion(),
-                    builder: (_, snap) => _SettingsRow(
-                      icon: Icons.info_outline,
-                      title: '版本',
-                      value: 'v${snap.data ?? '…'}',
-                    ),
+                _sectionLabel(context, '关于'),
+                _SettingsCard(
+                  child: Column(
+                    children: [
+                      FutureBuilder<String>(
+                        future: UpdateService.localVersion(),
+                        builder: (_, snap) => _SettingsRow(
+                          icon: Icons.info_outline,
+                          title: '版本',
+                          value: 'v${snap.data ?? '…'}',
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.system_update_alt,
+                        title: '检查更新',
+                        onTap: () => _checkUpdate(context),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.code_outlined,
+                        title: 'GitHub',
+                        onTap: () =>
+                            _openUrl('https://github.com/by-yitong/zcode-app'),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.description_outlined,
+                        title: '开源协议',
+                        value: 'MIT',
+                        onTap: () => _showLicenseDialog(context),
+                      ),
+                    ],
                   ),
-                  _SettingsRow(
-                    icon: Icons.system_update_alt,
-                    title: '检查更新',
-                    onTap: () => _checkUpdate(context),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.code_outlined,
-                    title: 'GitHub',
-                    onTap: () =>
-                        _openUrl('https://github.com/by-yitong/zcode-app'),
-                  ),
-                  _SettingsRow(
-                    icon: Icons.description_outlined,
-                    title: '开源协议',
-                    value: 'MIT',
-                    onTap: () => _showLicenseDialog(context),
-                  ),
-                ],
-              ),
-            ),
+                ),
 
-            const SizedBox(height: AppSpacing.lg),
-            // 断开连接 — 底部独立操作卡 (对齐截图退出登录: 黑字 logout, 无箭头)
-            _SettingsCard(
-              child: _SettingsRow(
-                icon: Icons.logout,
-                title: '断开连接',
-                showChevron: false,
-                onTap: () => _logout(context, ref),
-              ),
+                const SizedBox(height: AppSpacing.lg),
+                // 断开连接 — 底部独立操作卡 (对齐截图退出登录: 黑字 logout, 无箭头)
+                _SettingsCard(
+                  child: _SettingsRow(
+                    icon: Icons.logout,
+                    title: '断开连接',
+                    showChevron: false,
+                    onTap: () => _logout(context, ref),
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -412,15 +434,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       );
   }
 
-  /// 打开外部链接 (浏览器 / GitHub app)
-  Future<void> _openUrl(String url) async {
-    final uri = Uri.parse(url);
-    try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } catch (_) {
-      // 无可处理的应用时静默忽略
-    }
-  }
+  /// 打开链接 — 共享分流: http(s) → 站内浏览器; 其余 scheme → 系统外开
+  Future<void> _openUrl(String url) => openLinkInApp(context, url);
 
   /// 手动检查更新 (GitHub Releases)
   Future<void> _checkUpdate(BuildContext context) async {
@@ -588,7 +603,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     final current = ref.watch(pipLinesProvider);
                     final selected = n == current;
                     return ListTile(
-                      leading: const Icon(Icons.picture_in_picture_alt_outlined),
+                      leading: const Icon(
+                        Icons.picture_in_picture_alt_outlined,
+                      ),
                       title: Text('$n 行'),
                       trailing: selected
                           ? Icon(

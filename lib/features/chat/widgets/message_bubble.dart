@@ -4,16 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:gpt_markdown/gpt_markdown.dart';
 
-import '../../../core/relay/relay_events.dart';
 import '../../../providers/chat_provider.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 import '../../../shared/widgets/ai_markdown.dart';
+import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../screens/file_preview_screen.dart';
-import 'agent_card.dart';
 import 'chat_helpers.dart';
 import 'execution_trace.dart';
 import 'frozen_markdown.dart';
@@ -213,17 +211,19 @@ class MessageBubbleState extends State<MessageBubble> {
                       if (text.isNotEmpty)
                         AiMarkdown(
                           data: text,
-                          ink: Colors.white,
+                          // 主题化: 深浅色都可读 (原硬编码 Colors.white 在
+                          // 浅色主题下白字白底不可读)
+                          ink: theme.colorScheme.onSurface,
                           codeBg: Colors.black26,
                           minimal: true,
-                          bodyStyle: const TextStyle(
-                            color: Colors.white,
+                          bodyStyle: TextStyle(
+                            color: theme.colorScheme.onSurface,
                             fontSize: AppTextSizes.bodyMd,
                             height: 1.5,
                           ),
-                          inlineCode: const InlineCodeStyle(
+                          inlineCode: InlineCodeStyle(
                             fontFamily: kMonoFont,
-                            color: Colors.white,
+                            color: theme.colorScheme.onSurface,
                             backgroundColor: Colors.black26,
                             borderColor: Colors.transparent,
                             fontSizeFactor:
@@ -300,43 +300,28 @@ class MessageBubbleState extends State<MessageBubble> {
   }
 
   /// markdown 链接点击 (gpt_markdown 签名: url + title):
-  /// http(s) → 外部浏览器; 其他已知 scheme (mailto:/tel:) → 系统;
-  /// 其余 (file://、绝对/相对路径) → App 内文件预览页
+  /// file:// 与无 scheme 的路径 → App 内文件预览页;
+  /// 其余链接 (http(s) / mailto: / tel:) → 共享分流 openLinkInApp
+  /// (http(s) 站内浏览器, 其他 scheme 系统外开)
   Future<void> _onMarkdownLink(String url, String title) async {
     final trimmed = url.trim();
-    final lower = trimmed.toLowerCase();
-    if (lower.startsWith('http://') || lower.startsWith('https://')) {
-      try {
-        await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-      } catch (_) {
-        // 无可处理的应用时静默忽略
-      }
-      return;
-    }
     if (trimmed.isEmpty) return;
-    final scheme = Uri.tryParse(trimmed)?.scheme ?? '';
-    if (scheme.isNotEmpty && scheme.toLowerCase() != 'file') {
-      try {
-        await launchUrl(
-          Uri.parse(trimmed),
-          mode: LaunchMode.externalApplication,
-        );
-      } catch (_) {
-        // 无可处理的应用时静默忽略
-      }
+    final scheme = Uri.tryParse(trimmed)?.scheme.toLowerCase() ?? '';
+    if (scheme.isEmpty || scheme == 'file') {
+      if (!mounted) return;
+      // 文件类链接: 复用预览页纯函数解析 (file:// 剥离 / :line 剥离 / 相对拼 workspace)
+      final target = parseFileLinkTarget(trimmed, workspace: widget.workspacePath);
+      if (target.path.isEmpty) return;
+      await context.push(
+        filePreviewRouteUrl(
+          target.path,
+          workspace: widget.workspacePath,
+          line: target.line,
+        ),
+      );
       return;
     }
-    if (!mounted) return;
-    // 文件类链接: 复用预览页纯函数解析 (file:// 剥离 / :line 剥离 / 相对拼 workspace)
-    final target = parseFileLinkTarget(trimmed, workspace: widget.workspacePath);
-    if (target.path.isEmpty) return;
-    await context.push(
-      filePreviewRouteUrl(
-        target.path,
-        workspace: widget.workspacePath,
-        line: target.line,
-      ),
-    );
+    await openLinkInApp(context, trimmed);
   }
 
   /// AI 气泡的 Markdown 正文块 (统一样式见 AiMarkdown)。

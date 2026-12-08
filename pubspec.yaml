@@ -1,7 +1,7 @@
 name: zcode_app
 description: ZCode AI 编程助手移动客户端
 publish_to: 'none'
-version: 1.4.0+5
+version: 1.2.0
 
 environment:
   sdk: ^3.12.0
@@ -55,6 +55,7 @@ dependencies:
   device_info_plus: ^12.4.0
   package_info_plus: ^9.0.1
   path_provider: ^2.1.6
+  webview_flutter: ^4.10.0
 
 dev_dependencies:
   flutter_test:
@@ -73,7 +74,7 @@ dev_dependencies:
 # 应用图标生成配置 (运行: dart run flutter_launcher_icons)
 flutter_launcher_icons:
   android: true
-  ios: false
+  ios: true
   image_path: "assets/images/app_icon.png"
   # 自适应图标: 前景为图标图, 背景为品牌深色
   adaptive_icon_background: "#08090A"
@@ -87,6 +88,7 @@ flutter:
   assets:
     - assets/icons/
     - assets/images/
+    - assets/vendor/
 
   fonts:
     - family: Inter
@@ -104,3 +106,10 @@ flutter:
 dependency_overrides:
   flutter_overlay_window:
     path: third_party/flutter_overlay_window
+  # file_picker 本地副本: 原版 iOS SPM 依赖 github.com/zhangao0086/DKImagePickerController
+  # (branch 4.3.9), 本构建环境无法直连 GitHub, xcodebuild resolve 直接失败 (Empty reply
+  # from server)。副本已把 DKImagePickerController 及其全部传递依赖 (DKCamera/
+  # DKPhotoGallery/TOCropViewController/SwiftyGif/SDWebImage) vendored 到 third_party/ios/,
+  # Dart 与 Android 代码同 pub 10.3.10, Android 行为不变。
+  file_picker:
+    path: third_party/file_picker

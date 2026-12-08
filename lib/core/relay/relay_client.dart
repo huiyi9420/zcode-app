@@ -6,23 +6,22 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:uuid/uuid.dart';
 
+import '../network/reconnect_policy.dart';
+import '../network/zcode_account_api.dart';
 import 'relay_events.dart';
 import 'relay_protocol.dart';
 import 'rpc_codec.dart';
 
-/// Relay 连接配置 (实测验证)
+/// Relay 连接配置 (账号链路, 桌面端 3.16+, 实测验证)
 class RelayConfig {
-  /// WebSocket URL: wss://zcode.z.ai/ws?mid={mid}
+  /// WebSocket URL: wss://zcode.z.ai/api/v1/remote/ws2 (连接时追加 token/mid)
   final String wsUrl;
 
   /// 设备 SID (URL sid 参数, 含 d_ 前缀)
   final String deviceSid;
 
-  /// 密码哈希 (URL hash 参数, URL decode 后)
-  final String passHash;
-
-  /// Cookie (会话认证, 至少含 acw_tc)
-  final String cookie;
+  /// 设备 mid — ws2 URL 参数
+  final String mid;
 
   /// 设备名
   final String deviceName;
@@ -30,37 +29,63 @@ class RelayConfig {
   /// 应用版本
   final String appVersion;
 
-  const RelayConfig({
+  /// 取已存储的账号 JWT (返回 null = 未登录)
+  final Future<String?> Function()? jwtProvider;
+
+  /// 用 JWT 换短时 terminal token (POST /api/v1/remote/token role=terminal)。
+  /// 由上层组装 (如包一层 ZcodeAccountApi.issueTerminalToken),
+  /// RelayClient 只管协议不碰 dio。401 时应抛 AccountAuthExpiredException。
+  final Future<String> Function(String jwt)? terminalTokenFetcher;
+
+  RelayConfig({
     required this.wsUrl,
     required this.deviceSid,
-    required this.passHash,
-    required this.cookie,
+    required this.mid,
     this.deviceName = 'mobile-browser',
-    this.appVersion = '3.7.7',
+    this.appVersion = '3.16.2',
+    this.jwtProvider,
+    this.terminalTokenFetcher,
   });
 
-  /// 从 URL 参数构建配置
-  factory RelayConfig.fromUrl({
-    required String mid,
+  /// 3.16+ 账号链路配置: 连 ws2, 认证走 JWT 换短时票
+  factory RelayConfig.forAccount({
     required String deviceSid,
-    required String passHash,
-    required String cookie,
+    required String mid,
     String deviceName = 'mobile-browser',
+    String appVersion = '3.16.2',
+    Future<String?> Function()? jwtProvider,
+    Future<String> Function(String jwt)? terminalTokenFetcher,
   }) {
     return RelayConfig(
-      wsUrl: 'wss://zcode.z.ai/ws?mid=$mid',
+      wsUrl: 'wss://zcode.z.ai/api/v1/remote/ws2',
       deviceSid: deviceSid,
-      passHash: passHash,
-      cookie: cookie,
+      mid: mid,
       deviceName: deviceName,
+      appVersion: appVersion,
+      jwtProvider: jwtProvider,
+      terminalTokenFetcher: terminalTokenFetcher,
     );
+  }
+
+  /// ws2 连接 URL 组装: 在 [wsUrl] 上追加 token/mid 查询参数
+  /// (已有查询参数时续接, 不重复覆盖 mid)
+  static String wsUrlWithToken(
+    String wsUrl, {
+    required String token,
+    String? mid,
+  }) {
+    final uri = Uri.parse(wsUrl);
+    final params = Map<String, String>.from(uri.queryParameters);
+    params['token'] = token;
+    if (mid != null && mid.isNotEmpty) params['mid'] = mid;
+    return uri.replace(queryParameters: params).toString();
   }
 }
 
 /// ZCode Relay 协议客户端
 ///
 /// 完整实现 (实测 2026-06-15):
-/// 1. WebSocket 连接 + 4 步 HMAC 认证
+/// 1. WebSocket 连接 + 账号短时票认证 (JWT 换票, ws2 无 HMAC)
 /// 2. Bootstrap (工作区/任务列表)
 /// 3. Workspace Bridge + RPC Init 握手
 /// 4. RPC 二进制协议 (varint+tag 编解码)
@@ -93,6 +118,16 @@ class RelayClient {
   String? _activeBridgeSession;
   String? _currentWorkspaceKey;
   String? _currentTaskId;
+
+  /// 当前任务所属 host (readTree 行的 hostId, 本地为 'local')。
+  /// bridge-open 携带 taskId+taskHostId 时桌面端会先把窗口切到该任务的
+  /// 工作区再建桥 (prepareProjectWorkspace); 只带 workspaceKey 则仅当
+  /// 该工作区已在当前桌面窗口时才成功。
+  String? _currentTaskHostId;
+
+  /// 当前项目导航意图 (project:{projectId, hostId}, 无 taskId 时用)。
+  /// 桌面端硬规则: project 与 taskId 互斥, 同时带直接报错。
+  Map<String, dynamic>? _currentProject;
   bool _rpcReady = false;
   Completer<void>? _rpcReadyCompleter;
 
@@ -138,17 +173,19 @@ class RelayClient {
     await onRpcReadyChange.firstWhere((ready) => ready).timeout(timeout);
   }
 
-  int _reconnectAttempts = 0;
+  /// 重连退避阶梯 (指数 + 抖动; 见 reconnect_policy.dart)
+  final ReconnectBackoff _backoff;
   bool _intentionallyClosed = false;
 
   /// 进行中的连接 Future (单飞: 保证同一时刻只开一个 socket)
   /// zcode relay 同一 device_sid 只允许一个终端, 开两个会互相 KICK。
   Future<void>? _connectFuture;
 
-  static const _maxReconnectAttempts = 10;
+
   static const _heartbeatInterval = Duration(seconds: 30);
 
-  RelayClient({required this.config, this.logger});
+  RelayClient({required this.config, this.logger, ReconnectBackoff? backoff})
+    : _backoff = backoff ?? ReconnectBackoff();
 
   void _log(String level, String msg) => logger?.call(level, msg);
 
@@ -204,6 +241,9 @@ class RelayClient {
     _connectFuture = future;
     try {
       await future;
+    } on AccountAuthExpiredException catch (e) {
+      _onFatalAuthFailure(e);
+      rethrow;
     } finally {
       _connectFuture = null;
     }
@@ -212,17 +252,19 @@ class RelayClient {
   Future<void> _doConnect() async {
     _intentionallyClosed = false;
     _setState(RelayConnectionState.connecting);
-    _log('info', 'Connecting to ${config.wsUrl}');
+
+    // 认证 (账号链路):
+    // JWT → 换短时 terminal token → URL 追加 ?token=&mid= →
+    // ws2 无 auth_challenge/HMAC, auth_init 不带 role
+    final connectUrl = await _accountConnectUrl();
+    final headers = {'Origin': 'https://zcode.z.ai', 'User-Agent': 'Mozilla/5.0'};
+    _log('info', 'Connecting to ${_logSafeUrl(connectUrl)}');
 
     // ★ 必须带超时: 后台挂起时网络被系统掐断, 无超时的 connect 会永久挂起,
     // _connectFuture 停在 pending, 前台恢复后也无法恢复 (一直"正在重连")
     _socket = await WebSocket.connect(
-      config.wsUrl,
-      headers: {
-        'Cookie': config.cookie,
-        'Origin': 'https://zcode.z.ai',
-        'User-Agent': 'Mozilla/5.0',
-      },
+      connectUrl,
+      headers: headers,
     ).timeout(const Duration(seconds: 20));
     // 协议级心跳: 探针实测无心跳 ~30s 会被服务端空闲关闭
     _socket!.pingInterval = const Duration(seconds: 20);
@@ -242,9 +284,9 @@ class RelayClient {
     _authCompleter = authCompleter;
 
     // Step 1: 发送 auth_init
+    // ★ 不带 role 字段 (web 3.16.2 实测形态, 带了可能被拒)
     _sendRaw({
       'type': 'auth_init',
-      'role': 'terminal',
       'device_sid': config.deviceSid,
       'meta': {
         'platform': 'web',
@@ -261,7 +303,7 @@ class RelayClient {
 
     _startHeartbeat();
     // 认证成功才重置退避: 之前每次重连都在这里清零, 导致永远 2s 猛重连
-    _reconnectAttempts = 0;
+    _backoff.reset();
     _setState(RelayConnectionState.ready);
     _log('info', 'Authenticated successfully');
 
@@ -272,7 +314,75 @@ class RelayClient {
     }
   }
 
+  /// 网络恢复回调 — 由 providers 的 connectivity 监听驱动。
+  /// 清空退避阶梯并立即重连, 避免「网回来了还要等退避」的等待感。
+  Future<void> onNetworkRestored() async {
+    if (_intentionallyClosed) return;
+    if (_socket != null && _socket!.readyState == WebSocket.open) {
+      // 连接看似健在: 可能只是抖动, 但也可能 TCP 已半开 → 探活
+      _log('info', 'onNetworkRestored(): 连接看似健在, 心跳探活');
+      try {
+        _sendRaw({'type': 'pair_status_query', 'client_ts': _ts()});
+      } catch (e) {
+        _log('warn', 'onNetworkRestored(): 探活发送失败, 强制重连: $e');
+        await _forceReconnect();
+      }
+      return;
+    }
+    _log('info', 'onNetworkRestored(): 清空退避并立即重连');
+    await _forceReconnect();
+  }
+
+  Future<void> _forceReconnect() async {
+    _backoff.reset();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    final old = _socket;
+    _socket = null;
+    unawaited(old?.close());
+    try {
+      await connect();
+    } catch (e) {
+      _log('warn', '网络恢复后重连失败, 交给退避: $e');
+      _scheduleReconnect();
+    }
+  }
+
   Completer<void>? _authCompleter;
+
+  /// 账号链路: 取 JWT → 换短时 terminal token → 拼 ws2 URL
+  ///
+  /// - jwtProvider 返回空 → [AccountAuthExpiredException] (未登录)
+  /// - terminalTokenFetcher 抛的 401/[AccountAuthExpiredException] 原样上抛
+  Future<String> _accountConnectUrl() async {
+    final jwt = await config.jwtProvider?.call();
+    if (jwt == null || jwt.isEmpty) {
+      throw AccountAuthExpiredException('未登录: jwtProvider 未返回 JWT');
+    }
+    final fetcher = config.terminalTokenFetcher;
+    if (fetcher == null) {
+      throw StateError('RelayConfig.terminalTokenFetcher 未配置 (账号链路必需)');
+    }
+    final token = await fetcher(jwt);
+    return RelayConfig.wsUrlWithToken(
+      config.wsUrl,
+      token: token,
+      mid: config.mid,
+    );
+  }
+
+  /// 日志安全 URL: token 是短时凭据, 不落日志
+  static String _logSafeUrl(String url) {
+    if (!url.contains('token=')) return url;
+    try {
+      final uri = Uri.parse(url);
+      final params = Map<String, String>.from(uri.queryParameters);
+      if (params.containsKey('token')) params['token'] = '***';
+      return uri.replace(queryParameters: params).toString();
+    } catch (_) {
+      return url;
+    }
+  }
 
   /// 最后收到任意 WS 帧的时间 (revive 探活参考: 近期有帧 = 连接活跃)
   DateTime? _lastFrameAt;
@@ -344,7 +454,7 @@ class RelayClient {
       );
     }
 
-    _reconnectAttempts = 0;
+    _backoff.reset();
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
     try {
@@ -449,8 +559,6 @@ class RelayClient {
     final type = msg['type'] as String?;
 
     switch (type) {
-      case 'auth_challenge':
-        _handleAuthChallenge(msg);
       case 'auth_ack':
         _handleAuthAck(msg);
       case 'pair_status_ack':
@@ -468,25 +576,6 @@ class RelayClient {
       default:
         _log('debug', 'RECV [$type]');
     }
-  }
-
-  void _handleAuthChallenge(Map<String, dynamic> msg) {
-    final nonce = msg['nonce'] as String;
-    _log('info', 'Auth challenge received');
-
-    // proof = base64url(HMAC-SHA256(passHash, "nonce|terminal|deviceSid"))
-    final dataStr = '$nonce|terminal|${config.deviceSid}';
-    final hmac = crypto.Hmac(crypto.sha256, utf8.encode(config.passHash));
-    final proof = base64Url
-        .encode(hmac.convert(utf8.encode(dataStr)).bytes)
-        .replaceAll('=', '');
-
-    _sendRaw({
-      'type': 'auth_response',
-      'device_sid': config.deviceSid,
-      'proof': proof,
-      'client_ts': _ts(),
-    });
   }
 
   void _handleAuthAck(Map<String, dynamic> msg) {
@@ -524,12 +613,29 @@ class RelayClient {
     }
 
     // 其他 data 层消息
-    if (zt == 'bridge-degraded') {
-      _log('warn', '★ bridge-degraded! payload=$payload');
-      _log(
-        'warn',
-        '  pending RPC: ${_pendingRpc.length}, rpcReady=$_rpcReady, bridgeGen=$_bridgeGeneration',
-      );
+    if (zt == 'bridge-degraded' || zt == 'workspace-bridge-error') {
+      // ★ 必须按 bridgeSessionId 过滤: 切换工作区/他端被顶时, 桌面会给
+      // 「旧桥」推作废通知。不分青红皂白当当前桥死了 → 拆掉健康的桥
+      // → 快照中断 → 表现为"加载超时" (06:20 实测回归)。
+      final frameSession = payload['bridgeSessionId'] as String?;
+      if (frameSession == null || frameSession != _activeBridgeSession) {
+        _log('debug', '忽略旧桥/他端通知 [$zt]: session=$frameSession');
+        return;
+      }
+      if (zt == 'workspace-bridge-error') {
+        // 稳态收到 (非打开期间的拒绝): 桥已不可用, 按降级处理重开。
+        // 打开期间的拒绝带 requestId, 已被上方 pending 匹配消费并快速失败。
+        _log(
+          'warn',
+          'workspace-bridge-error: reason=${payload['reason']} error=${payload['error']}',
+        );
+      } else {
+        _log('warn', '★ bridge-degraded! payload=$payload');
+        _log(
+          'warn',
+          '  pending RPC: ${_pendingRpc.length}, rpcReady=$_rpcReady, bridgeGen=$_bridgeGeneration',
+        );
+      }
       _onBridgeDegraded();
       return;
     }
@@ -621,8 +727,21 @@ class RelayClient {
         'bridgeGeneration': _bridgeGeneration,
         if (_currentRecoveryId != null) 'recoveryId': _currentRecoveryId,
         'workspaceKey': key,
-        if (_currentTaskId != null) 'taskId': _currentTaskId!,
+        if (_currentTaskId != null &&
+            _currentTaskHostId != null &&
+            _currentProject == null)
+          'taskId': _currentTaskId!,
+        if (_currentTaskId != null && _currentTaskHostId != null)
+          'taskHostId': _currentTaskHostId!,
+        if ((_currentTaskId == null || _currentTaskHostId == null) &&
+            _currentProject != null)
+          'project': _currentProject,
       });
+      if (resp['zcode_type'] == 'workspace-bridge-error') {
+        throw Exception(
+          'bridge-error [${resp['reason'] ?? ''}]: ${resp['error'] ?? 'unknown'}',
+        );
+      }
       // 更新 recoveryId
       final bridgeData = resp['bridge'] as Map<String, dynamic>?;
       final newRid =
@@ -645,18 +764,26 @@ class RelayClient {
 
   void _handleRpcFrame(Map<String, dynamic> frame) {
     // V4: 收到服务端 rpc-frame 后必须发 rpc-frame-ack 回去
+    // ★ ack 必须带帧自身的 bridgeSessionId/bridgeGeneration: 重连换代后
+    // 旧桥在途帧若用"当前"身份确认, 服务端对不上号 → 重放缓冲 45s 宽限
+    // 到期 → remote.rpcFrame.replayGraceExceeded 终端降级拆桥。
     final messageSeq = frame['messageSeq'];
-    if (messageSeq != null && _activeBridgeSession != null) {
-      _sendRaw({
-        'type': 'data',
-        'payload': {
-          'zcode_type': 'rpc-frame-ack',
-          'bridgeSessionId': _activeBridgeSession,
-          'bridgeGeneration': _bridgeGeneration,
-          'ackMessageSeq': messageSeq,
-        },
-        'client_ts': _ts(),
-      });
+    if (messageSeq != null) {
+      final frameSession =
+          frame['bridgeSessionId'] as String? ?? _activeBridgeSession;
+      if (frameSession != null) {
+        _sendRaw({
+          'type': 'data',
+          'payload': {
+            'zcode_type': 'rpc-frame-ack',
+            'bridgeSessionId': frameSession,
+            'bridgeGeneration':
+                frame['bridgeGeneration'] as int? ?? _bridgeGeneration,
+            'ackMessageSeq': messageSeq,
+          },
+          'client_ts': _ts(),
+        });
+      }
     }
 
     final dataBase64 = frame['dataBase64'] as String?;
@@ -935,28 +1062,55 @@ class RelayClient {
 
   void _scheduleReconnect() {
     if (_intentionallyClosed) return;
-    if (_reconnectAttempts >= _maxReconnectAttempts) {
+    if (_reconnectTimer != null) return; // 已有重连定时器在走, 去重
+    if (_backoff.attempts >= ReconnectPolicy.maxAttempts) {
+      _log('warn', '重连次数耗尽 (${_backoff.attempts}) → error');
+      if (!_errorController.isClosed) {
+        _errorController.add('重连失败次数过多, 请检查网络或重新登录');
+      }
       _setState(RelayConnectionState.error);
       return;
     }
-    _reconnectAttempts++;
+    final delay = _backoff.nextDelay();
     _setState(RelayConnectionState.reconnecting);
-    final delay = Duration(
-      seconds: min(30, pow(2, _reconnectAttempts).toInt()),
+    _log(
+      'info',
+      'Reconnect in ${delay.inMilliseconds}ms '
+      '(#${_backoff.attempts}, 指数退避+抖动)',
     );
-    _log('info', 'Reconnect in ${delay.inSeconds}s (#$_reconnectAttempts)');
-    _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () async {
+      _reconnectTimer = null;
       try {
         await connect();
       } catch (e) {
         _log('warn', '重连尝试失败: $e');
-        _scheduleReconnect();
       }
     });
   }
 
+  /// 鉴权类失败 (JWT 过期/未登录): 立即停手并置 error, 不进无限重试
+  void _onFatalAuthFailure(Object e) {
+    if (_intentionallyClosed) return;
+    _backoff.reset();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _heartbeatTimer?.cancel();
+    _log('error', '鉴权失败, 停止重连: ${_trunc(e, 120)}');
+    if (!_errorController.isClosed) {
+      _errorController.add('登录已过期, 请重新登录: ${_trunc(e, 120)}');
+    }
+    final s = _socket;
+    _socket = null;
+    unawaited(s?.close());
+    _setState(RelayConnectionState.error);
+  }
+
   void _onError(dynamic error) {
+    // 鉴权类错误不重试 (重试也是同一个 401)
+    if (error is AccountAuthExpiredException) {
+      _onFatalAuthFailure(error);
+      return;
+    }
     _log('error', 'WebSocket error: $error');
     if (!_errorController.isClosed) _errorController.add('$error');
     _setState(RelayConnectionState.error);
@@ -990,6 +1144,40 @@ class RelayClient {
     return _requestResponse('workspace-list-request', {});
   }
 
+  /// 全局项目/任务树 — window-project.readTree (3.16 网页侧栏同源)
+  ///
+  /// bootstrap/workspace-list 自 3.16 起不再含 tasks; 网页端侧栏通过
+  /// window-project channel 的 readTree 读全局任务库 (active/pinned/archived
+  /// 全量, 每条带 workspacePath/hostId/projectId/pinned/archived)。
+  /// 变更通知走 zcode-task.onDynamicWorkspaceEvent(workspace_task_list_changed)。
+  ///
+  /// bridge 打开后 window-project 才存在; 旧桌面端回退 'project' channel。
+  Future<Map<String, dynamic>> projectReadTree({
+    bool includeDeleted = true,
+    bool includeDeletedTasks = true,
+  }) async {
+    final args = [
+      {
+        'includeDeleted': includeDeleted,
+        'includeDeletedTasks': includeDeletedTasks,
+      },
+    ];
+    try {
+      final resp = await _rpcCall(
+        'window-project',
+        'readTree',
+        args,
+        timeout: const Duration(seconds: 10),
+      );
+      if (resp.body is Map) return Map<String, dynamic>.from(resp.body as Map);
+      return {'raw': resp.body};
+    } on RpcException {
+      final resp = await _rpcCall('project', 'readTree', args);
+      if (resp.body is Map) return Map<String, dynamic>.from(resp.body as Map);
+      return {'raw': resp.body};
+    }
+  }
+
   // ================================================================
   // 公开 API — bridge 层
   // ================================================================
@@ -1003,13 +1191,33 @@ class RelayClient {
   ///
   /// 网页端模式: bridge 全局只开一次, 切换/打开会话仅重新订阅 (零开销返回)。
   /// 只有 RPC 未就绪或目标工作区不同才完整 (重) 开。
-  Future<void> ensureBridgeOpen(String workspaceKey, {String? taskId}) async {
+  ///
+  /// [taskHostId]: 任务所属 host (readTree hostId)。携带它 + taskId 时,
+  /// 桌面端会自动切换窗口到任务工作区 (跨工作区会话必须, 否则报
+  /// 「目标工作区不在当前桌面窗口中」)。
+  ///
+  /// [project]: 项目导航 {projectId, hostId} (无 taskId 时用, 与 taskId
+  /// 互斥)。携带时桌面端为项目自动开工作区标签 — 打开未在桌面窗口的
+  /// 项目 (网页端 openProjectDraft 同源)。
+  Future<void> ensureBridgeOpen(
+    String workspaceKey, {
+    String? taskId,
+    String? taskHostId,
+    Map<String, dynamic>? project,
+  }) async {
     if (_rpcReady && _currentWorkspaceKey == workspaceKey) {
       // 已有可用 bridge: 只更新恢复上下文 (degraded 时带回 taskId)
       _currentTaskId = taskId;
+      if (taskHostId != null) _currentTaskHostId = taskHostId;
+      if (project != null) _currentProject = project;
       return;
     }
-    await openWorkspaceBridge(workspaceKey, taskId: taskId);
+    await openWorkspaceBridge(
+      workspaceKey,
+      taskId: taskId,
+      taskHostId: taskHostId,
+      project: project,
+    );
   }
 
   /// 打开工作区桥接, 等待 RPC Init
@@ -1023,6 +1231,8 @@ class RelayClient {
   Future<Map<String, dynamic>> openWorkspaceBridge(
     String workspaceKey, {
     String? taskId,
+    String? taskHostId,
+    Map<String, dynamic>? project,
   }) {
     final pending = _bridgeOpenFuture;
     if (pending != null) {
@@ -1031,18 +1241,45 @@ class RelayClient {
         (_) => {'bridgeSessionId': _activeBridgeSession, 'rpcReady': true},
       );
     }
-    final future = _doOpenWorkspaceBridge(workspaceKey, taskId: taskId);
+    final future = _doOpenWorkspaceBridge(
+      workspaceKey,
+      taskId: taskId,
+      taskHostId: taskHostId,
+      project: project,
+    );
     _bridgeOpenFuture = future;
     return future.whenComplete(() => _bridgeOpenFuture = null);
+  }
+
+  /// 重连远程工作区 (workspace-reconnect-request)。
+  /// 远程工作区连接掉线后 bridge-open 会报「请先重连」, 先调这个再开桥。
+  Future<void> reconnectWorkspace(String workspaceKey) async {
+    _log('info', 'Reconnecting workspace: $workspaceKey');
+    final resp = await _requestResponse(
+      'workspace-reconnect-request',
+      {'workspaceKey': workspaceKey},
+      timeout: const Duration(seconds: 45),
+    );
+    if (resp['success'] != true) {
+      throw Exception(
+        'workspace reconnect failed: ${resp['error'] ?? resp['success']}',
+      );
+    }
+    _log('info', 'Workspace reconnected ✓: $workspaceKey');
   }
 
   Future<Map<String, dynamic>> _doOpenWorkspaceBridge(
     String workspaceKey, {
     String? taskId,
+    String? taskHostId,
+    Map<String, dynamic>? project,
+    bool allowReconnectRetry = true,
   }) async {
     final sw = Stopwatch()..start();
     _currentWorkspaceKey = workspaceKey;
     _currentTaskId = taskId;
+    _currentTaskHostId = taskHostId;
+    _currentProject = project;
     _bridgeGeneration++;
     _seqCounter = 0;
     _rpcReqId = 0;
@@ -1056,17 +1293,56 @@ class RelayClient {
       'Opening bridge: workspace=$workspaceKey taskId=${taskId ?? "none"}',
     );
 
+    // ★ 桌面端硬规则: project 与 taskId 互斥; taskId 必须配 taskHostId 才有
+    // 切窗能力。任务缺 hostId 但有项目信息 → 走项目导航 (省略 taskId,
+    // 会话靠订阅定位, 不影响打开)。
+    final navByProject = taskId != null && taskHostId == null && project != null;
+    final effTaskId = navByProject ? null : taskId;
     final resp = _requestResponse('workspace-bridge-open', {
       'bridgeSessionId': bridgeSessionId,
       'bridgeGeneration': _bridgeGeneration,
       'workspaceKey': workspaceKey,
-      if (taskId != null) 'taskId': taskId,
+      if (effTaskId != null) 'taskId': effTaskId,
+      if (effTaskId != null && taskHostId != null) 'taskHostId': taskHostId,
+      if (effTaskId == null && project != null) 'project': project,
     });
+    _log(
+      'info',
+      'bridge-open 帧: ws=$workspaceKey '
+      'taskId=${effTaskId ?? "无"} taskHostId=${effTaskId != null ? (taskHostId ?? "无") : "无"} '
+      'project=${effTaskId == null ? (project ?? "无") : "无"}'
+      '${navByProject ? " (任务缺 hostId, 改走项目导航)" : ""}',
+    );
     _v4HandshakeDone = false;
     _v4HandshakeFuture = null;
 
     // 同时等 bridge-ready + RPC Init
     final bridgeReady = await resp;
+    // ★ bridge-error 快速失败: 桌面端拒绝开桥时回 workspace-bridge-error
+    // (同 requestId)。不检查会干等 RPC Init 15s 超时, 报错误导。
+    if (bridgeReady['zcode_type'] == 'workspace-bridge-error') {
+      final err = bridgeReady['error'] as String? ?? 'unknown';
+      final reason = bridgeReady['reason'] as String? ?? '';
+      // 远程工作区连接掉线: 先重连, 再用新 bridge 身份重试一次
+      // (桌面端拒绝同 bridgeSessionId+generation 的重复意图)
+      if (allowReconnectRetry && err.contains('请先重连')) {
+        _log('warn', 'bridge-error: 远程工作区未连接, 重连后重试: $err');
+        try {
+          await reconnectWorkspace(workspaceKey);
+          return _doOpenWorkspaceBridge(
+            workspaceKey,
+            taskId: taskId,
+            taskHostId: taskHostId,
+            project: project,
+            allowReconnectRetry: false,
+          );
+        } catch (e) {
+          throw Exception('Bridge error [$reason] (重连失败: $e): $err');
+        }
+      }
+      _log('error', 'bridge-error [$reason]: $err');
+      throw Exception('Bridge error [$reason]: $err');
+    }
     // ★ V4: 从 bridge-ready 响应提取 recoveryId
     final bridgeData = bridgeReady['bridge'] as Map<String, dynamic>?;
     _currentRecoveryId =
@@ -1439,17 +1715,49 @@ class RelayClient {
   }
 
   /// 热切换会话模型 — zcode-session.setModel
-  /// [model] 为完整 ID `<providerUuid>/<slug>` (来自 readWorkspaceState)。
+  ///
+  /// [model] 为完整 ID `<providerId>/<modelId>` (来自 model-selection.getView)。
+  /// ★ 3.16+ wire 形状 (桌面端 asar 实测): model 是对象 {providerId, modelId},
+  ///   传字符串会被服务端 zod 拒绝 (expected object, received string)。
+  ///   旧版桌面端只认字符串 — 对象被拒时回退字符串重试。
   Future<Map<String, dynamic>> setSessionModel({
     required String workspacePath,
+    String? workspaceIdentity,
     required String sessionId,
     required String model,
   }) async {
-    final resp = await _rpcCall('zcode-session', 'setModel', [
-      {'workspacePath': workspacePath, 'sessionId': sessionId, 'model': model},
-    ]);
-    if (resp.body is Map) return resp.body as Map<String, dynamic>;
-    return {'raw': resp.body};
+    // 拆 'provider/model': 取第一段作 providerId, 余段并回 modelId
+    // (防御 modelId 含斜杠的非预期形态)
+    final idx = model.indexOf('/');
+    final modelObj =
+        idx > 0
+            ? {
+              'providerId': model.substring(0, idx),
+              'modelId': model.substring(idx + 1),
+            }
+            : {'modelId': model};
+
+    Map<String, dynamic> args(bool asObject) => {
+      'workspacePath': workspacePath,
+      if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
+      'sessionId': sessionId,
+      'model': asObject ? modelObj : model,
+    };
+
+    try {
+      final resp = await _rpcCall('zcode-session', 'setModel', [
+        args(true),
+      ]);
+      if (resp.body is Map) return resp.body as Map<String, dynamic>;
+      return {'raw': resp.body};
+    } on RpcException {
+      // 旧版桌面端 (3.16 前) 只认字符串 model
+      final resp = await _rpcCall('zcode-session', 'setModel', [
+        args(false),
+      ]);
+      if (resp.body is Map) return resp.body as Map<String, dynamic>;
+      return {'raw': resp.body};
+    }
   }
 
   // ================================================================
@@ -1498,6 +1806,13 @@ class RelayClient {
         'clientId': _v4ClientId,
         'appVersion': config.appVersion,
         'clientKind': 'mobileApp',
+        // 3.17 抓包实证: 网页端声明能力位, 服务端据此裁剪发帧形态
+        // (historyFirst=订阅先发历史, workflowRunDeltas=workflow 增量帧)
+        'capabilities': {
+          'workspaceHookReviewUi': true,
+          'historyFirst': true,
+          'workflowRunDeltas': true,
+        },
       },
     ]);
     _log('info', 'V4 initialized (clientId=$_v4ClientId)');
@@ -1596,6 +1911,7 @@ class RelayClient {
     int? baseRevision,
     String? baseLogEpoch,
     Map<String, dynamic>? envelopeExtras,
+    Map<String, dynamic>? outerExtras,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final cmdId =
@@ -1620,6 +1936,10 @@ class RelayClient {
         'workspacePath': workspacePath,
         if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
         'envelope': envelope,
+        // 命令专属外层字段 (如 createSession 的 projectId — 抓包实证网页端
+        // 必带: 真实项目传项目 ID, 草稿工作区显式传 null。缺传会导致 host 端
+        // task-index 的 project_id 为空, 桌面端按项目归组时该会话无处安放)
+        ...?outerExtras,
       },
     ]);
 
@@ -1643,12 +1963,16 @@ class RelayClient {
   /// 3.7.7 抓包实测 (2026-08-15): 网页端已不再调 zcode-session.createSession RPC,
   /// 改走 V4 命令, envelope 不带 baseRevision, payload 结构:
   ///   {workspaceId: <workspaceIdentity>, config: {mode, followupMode: "queue"}}
+  /// 3.17.1 抓包实测 (2026-11-02): 外层参数必带 projectId — 真实项目传
+  /// 项目 ID (host 端写入 task-index 的 project_id, 决定桌面端项目归组),
+  /// 草稿工作区显式传 null。缺传时 host 端无运行时回填, 会话将不属于任何项目。
   /// 响应: {status: "accepted", result: {type: "createSession", sessionId}}
   /// 返回新 sessionId。
   Future<String> createSessionV4({
     required String workspacePath,
     String? workspaceIdentity,
     required String mode,
+    String? projectId,
   }) async {
     final resp = await sendConversationCommandV4(
       workspacePath: workspacePath,
@@ -1658,6 +1982,7 @@ class RelayClient {
         'workspaceId': workspaceIdentity ?? workspacePath,
         'config': {'mode': mode, 'followupMode': 'queue'},
       },
+      outerExtras: {'projectId': projectId},
     );
     final result = resp['result'];
     final sessionId = result is Map ? result['sessionId'] as String? : null;
@@ -1688,12 +2013,12 @@ class RelayClient {
     baseLogEpoch: baseLogEpoch,
   );
 
-  /// V4 分页加载历史消息
+  /// V4 分页加载历史消息 (网页端每页 200)
   Future<Map<String, dynamic>> conversationRowsRangeV4({
     required String workspacePath,
     required String sessionId,
     int? beforeRowId,
-    int limit = 50,
+    int limit = 200,
     String? workspaceIdentity,
   }) async {
     final resp = await _rpcCall('zcode-agent', 'conversationRowsRangeV4', [
@@ -1958,7 +2283,10 @@ class RelayClient {
         throw StateError('attachmentReadV4 响应非 Map: ${resp.body}');
       }
       final body = resp.body as Map<String, dynamic>;
-      final chunk = body['bytes'] as String? ?? '';
+      // 3.17.2 实测: 服务端返回 dataBase64 (旧字段 bytes 已无内容);
+      // 两字段都接受, 避免字段改名导致读回空字节、图片静默不显示。
+      final chunk =
+          body['bytes'] as String? ?? body['dataBase64'] as String? ?? '';
       if (chunk.isEmpty) break; // 防御: 空分片 + nextOffset 会死循环
       b64.write(chunk);
       final next = body['nextOffset'];
@@ -2039,6 +2367,57 @@ class RelayClient {
     _log('info', 'V4 sessions-index unsubscribe: $subscriptionId');
   }
 
+  /// 通用原始帧订阅 (LISTEN + activate 激活动作; type-204 事件按 LISTEN
+  /// 请求 id 路由到原始 map 表, body 原样转发)。供 file-watcher 等动态通道
+  /// 复用。失败自动清理 LISTEN 并关闭流 (模式同 [subscribeSessionsIndexV4])。
+  Future<Stream<Map<String, dynamic>>> subscribeRawFrames(
+    String channel,
+    String event,
+    Map<String, dynamic> listenArgs, {
+    required Future<void> Function() activate,
+  }) async {
+    _rpcReqId++;
+    final id = _rpcReqId;
+    final controller = StreamController<Map<String, dynamic>>();
+    _indexFrameSubs[id] = controller;
+    _sendRpcFrameData(RpcCodec.encodeListen(id, channel, event, listenArgs));
+    try {
+      await activate();
+      return controller.stream;
+    } catch (e) {
+      _indexFrameSubs.remove(id);
+      unawaited(controller.close());
+      _sendRpcFrameData(RpcCodec.encodeUnlisten(id));
+      rethrow;
+    }
+  }
+
+  /// 原始帧 LISTEN (标量参数版, 带 dispose 退订口)。
+  ///
+  /// 与 [subscribeRawFrames] 的差异: listenArgs 可为任意标量 (2026-10-27
+  /// 抓包实证: file-watcher/onDynamicChange 的 LISTEN 参数是 watchId 字符串,
+  /// 如 body:"115"); 不做激活动作 — 调用方需自行先发激活调用 (对齐网页
+  /// 时序: watch 拿 id → LISTEN(id)); 返回 dispose 主动退订。
+  ({Stream<Map<String, dynamic>> stream, void Function() dispose})
+  listenRawFrames(String channel, String event, dynamic listenArgs) {
+    _rpcReqId++;
+    final id = _rpcReqId;
+    final controller = StreamController<Map<String, dynamic>>();
+    _indexFrameSubs[id] = controller;
+    _log('info', '→ LISTEN #$id: $channel.$event args=${_trunc(listenArgs, 200)}');
+    _sendRpcFrameData(RpcCodec.encodeListen(id, channel, event, listenArgs));
+    return (
+      stream: controller.stream,
+      dispose: () {
+        _indexFrameSubs.remove(id);
+        if (!controller.isClosed) unawaited(controller.close());
+        if (!_rpcReady) return;
+        _log('info', '→ UNLISTEN #$id');
+        _sendRpcFrameData(RpcCodec.encodeUnlisten(id));
+      },
+    );
+  }
+
   /// 通用 RPC 调用 (兜底, 用于尚未封装的方法)
   Future<RpcFrame> rpcCall(String channel, String method, dynamic args) {
     return _rpcCall(channel, method, args);
@@ -2098,16 +2477,22 @@ class RelayClient {
     return {'raw': resp.body};
   }
 
-  /// 关闭/结束会话 — session/close
+  /// 关闭/结束会话 — 3.17 抓包实证: 网页端已改用 session/closeSession
+  /// (参数不变); 旧桌面端只认 session/close, 失败时回退。
   Future<Map<String, dynamic>> closeSession({
     required String workspacePath,
     required String sessionId,
   }) async {
-    final resp = await _rpcCall('zcode-session', 'close', [
-      {'workspacePath': workspacePath, 'sessionId': sessionId},
-    ]);
-    if (resp.body is Map) return resp.body as Map<String, dynamic>;
-    return {'raw': resp.body};
+    final args = {'workspacePath': workspacePath, 'sessionId': sessionId};
+    try {
+      final resp = await _rpcCall('zcode-session', 'closeSession', [args]);
+      if (resp.body is Map) return resp.body as Map<String, dynamic>;
+      return {'raw': resp.body};
+    } on RpcException {
+      final resp = await _rpcCall('zcode-session', 'close', [args]);
+      if (resp.body is Map) return resp.body as Map<String, dynamic>;
+      return {'raw': resp.body};
+    }
   }
 
   /// 获取 Token 用量 — session/usage

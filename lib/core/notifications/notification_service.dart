@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -47,35 +48,56 @@ class NotificationService {
   static Future<void> init() async {
     if (_initialized) return;
     try {
+      // 初始化参数按平台分支: flutter_local_notifications 在 iOS 上
+      // initialize 要求提供 Darwin 设置, 缺省会抛 ArgumentError (22.3.1
+      // 源码 platform 分发处显式校验), 故 iOS 传 DarwinInitializationSettings;
+      // Android 路径与原实现完全一致。
+      final settings = Platform.isIOS
+          ? const InitializationSettings(
+              // HIG: 启动即弹通知权限是反模式, 且 initialize 的授权请求
+              // 会挂起 main() → runApp 被阻塞 (弹窗期间整屏空白, 灵动岛
+              // 下无任何内容)。改为初始化时不请求, 登录成功后由
+              // [requestIOSPermissions] 在有价值的上下文中请求。
+              iOS: DarwinInitializationSettings(
+                requestAlertPermission: false,
+                requestSoundPermission: false,
+                requestBadgePermission: false,
+              ),
+            )
+          : const InitializationSettings(
+              android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+            );
       await _local.initialize(
-        settings: const InitializationSettings(
-          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
-        ),
+        settings: settings,
         onDidReceiveNotificationResponse: _onNotificationTap,
       );
-      // Android 13+ 通知运行时权限
+      // Android 13+ 通知运行时权限 (iOS 侧 resolve 返回 null, ?. 静默跳过)
       await _local
           .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin
           >()
           ?.requestNotificationsPermission();
 
-      // 前台服务配置: 常驻通知走 LOW 级静音通道
-      FlutterForegroundTask.init(
-        androidNotificationOptions: AndroidNotificationOptions(
-          channelId: 'zcode_keepalive',
-          channelName: '后台连接',
-          channelDescription: '保持与 ZCode 服务器的消息连接',
-          channelImportance: NotificationChannelImportance.LOW,
-          priority: NotificationPriority.LOW,
-          onlyAlertOnce: true,
-        ),
-        iosNotificationOptions: const IOSNotificationOptions(),
-        foregroundTaskOptions: ForegroundTaskOptions(
-          eventAction: ForegroundTaskEventAction.nothing(), // 纯保活, 无周期任务
-          allowWakeLock: true,
-        ),
-      );
+      // 前台服务配置: 常驻通知走 LOW 级静音通道。
+      // 仅 Android — keep-alive 前台服务是 Android 概念, iOS 侧实现语义
+      // 与 Android 不一致 (无法真正常驻), 门控跳过降级为 no-op。
+      if (Platform.isAndroid) {
+        FlutterForegroundTask.init(
+          androidNotificationOptions: AndroidNotificationOptions(
+            channelId: 'zcode_keepalive',
+            channelName: '后台连接',
+            channelDescription: '保持与 ZCode 服务器的消息连接',
+            channelImportance: NotificationChannelImportance.LOW,
+            priority: NotificationPriority.LOW,
+            onlyAlertOnce: true,
+          ),
+          iosNotificationOptions: const IOSNotificationOptions(),
+          foregroundTaskOptions: ForegroundTaskOptions(
+            eventAction: ForegroundTaskEventAction.nothing(), // 纯保活, 无周期任务
+            allowWakeLock: true,
+          ),
+        );
+      }
       _initialized = true;
       appLog.i('[Notify] 通知服务初始化完成');
     } catch (e) {
@@ -89,8 +111,27 @@ class NotificationService {
 
   static var _serviceStarted = false;
 
+  /// iOS 通知权限请求 — HIG 要求在用户已理解价值的时机弹, 不在启动时。
+  /// 由 keepAliveProvider 在登录成功后 fire-and-forget 调用;
+  /// 弹窗不再阻塞启动首帧。
+  static Future<void> requestIOSPermissions() async {
+    if (!Platform.isIOS || !_initialized) return;
+    try {
+      final granted = await _local
+          .resolvePlatformSpecificImplementation<
+            IOSFlutterLocalNotificationsPlugin
+          >()
+          ?.requestPermissions(alert: true, sound: true, badge: true);
+      appLog.i('[Notify] iOS 通知权限请求完成: granted=$granted');
+    } catch (e) {
+      appLog.w('[Notify] iOS 通知权限请求失败: $e');
+    }
+  }
+
   static Future<void> startKeepAlive() async {
     if (!_initialized || _serviceStarted) return;
+    // 前台服务仅 Android (iOS 无对应能力, 见 init 内注释); 非 Android no-op
+    if (!Platform.isAndroid) return;
     final result = await FlutterForegroundTask.startService(
       serviceId: 256,
       serviceTypes: [ForegroundServiceTypes.remoteMessaging],

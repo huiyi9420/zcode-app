@@ -65,3 +65,13 @@ linux/
 
 # golden 测试失败产物
 test/failures/
+
+# 版本化 tipa 归档 (tool/build_tipa.sh 产物, 不进库)
+dist/
+
+# vendored 依赖的测试资源/示例 (只保留 lib+平台代码)
+third_party/file_picker/test/
+third_party/file_picker/example/
+third_party/ios/**/Tests/
+third_party/ios/**/*.xcodeproj/xcuserdata/
+third_party/ios/**/*.xcworkspace/xcuserdata/

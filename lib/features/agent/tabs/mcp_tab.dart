@@ -4,7 +4,6 @@ library;
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/logging/app_logger.dart';
@@ -12,6 +11,7 @@ import '../../../../providers/app_providers.dart';
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/widgets/app_section_header.dart';
 import '../../../../shared/widgets/app_tile_group.dart';
+import '../../../../shared/widgets/in_app_browser_screen.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../widgets/caps_widgets.dart';
@@ -367,14 +367,12 @@ class McpTabState extends ConsumerState<McpTab>
     );
   }
 
-  /// 打开 MCP OAuth 授权页 (外部浏览器); 返回 App 后下拉刷新看状态
+  /// 打开 MCP OAuth 授权页: 共享分流 — http(s) → 站内浏览器; 其余 scheme
+  /// → 系统外开 (失败时提示)。返回 App 后下拉刷新看状态。
   Future<void> _openAuthorization(String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } catch (e) {
-      _snack('无法打开授权页: $e');
+    final result = await openLinkInApp(context, url);
+    if (result == LinkOpenResult.externalFailed && mounted) {
+      _snack('无法打开授权页 (无可用应用处理)');
     }
   }
 

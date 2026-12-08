@@ -1,5 +1,6 @@
-// 聊天页三段式悬浮胶囊 Header + 上下文用量弹窗"压缩"按钮 widget 测试。
-// (不跑 golden; 只验结构存在性与回调触发)
+// 聊天页三段式悬浮胶囊 Header + 用量详情弹窗"压缩"按钮 widget 测试。
+// (不跑 golden; 只验结构存在性与回调触发; 弹窗已并入 UsageDetailSheet
+//  的「本会话 Token」区块)
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -117,7 +118,7 @@ void main() {
     expect(pipTaps, 1);
   });
 
-  testWidgets('上下文用量弹窗: 压缩按钮关闭弹窗并触发 onCompact', (tester) async {
+  testWidgets('用量详情: 压缩按钮关闭弹窗并触发 onCompact', (tester) async {
     var compacted = false;
     await tester.pumpWidget(
       _wrap(
@@ -130,13 +131,14 @@ void main() {
 
     await tester.tap(find.byType(ContextLengthIndicator));
     await tester.pumpAndSettle();
-    expect(find.text('上下文用量'), findsOneWidget);
+    // 原「上下文用量」弹窗已并入 UsageDetailSheet (本会话 Token 区块)
+    expect(find.text('本会话 Token'), findsOneWidget);
     expect(find.text('压缩'), findsOneWidget);
 
     await tester.tap(find.text('压缩'));
     await tester.pumpAndSettle();
     expect(compacted, isTrue);
-    expect(find.text('上下文用量'), findsNothing); // 弹窗已关闭
+    expect(find.text('本会话 Token'), findsNothing); // 弹窗已关闭
   });
 
   testWidgets('onCompact 为 null → 压缩按钮隐藏', (tester) async {
@@ -149,7 +151,7 @@ void main() {
     );
     await tester.tap(find.byType(ContextLengthIndicator));
     await tester.pumpAndSettle();
-    expect(find.text('上下文用量'), findsOneWidget);
+    expect(find.text('本会话 Token'), findsOneWidget);
     expect(find.text('压缩'), findsNothing);
   });
 

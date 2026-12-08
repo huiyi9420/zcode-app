@@ -65,6 +65,11 @@ class _FrozenTailMarkdownState extends State<FrozenTailMarkdown> {
   String? _lastData;
   Widget? _lastResult;
 
+  /// 上次构建用的样式 — 主题切换 (深↔浅) 时颜色残留的病灶:
+  /// 冻结实例与复用缓存里的 widget 都带着旧色, 必须整体作废重建。
+  Color? _lastInk;
+  Color? _lastCodeBg;
+
   /// 从末尾往回找安全块边界, 返回切点 (前缀长度, 含结尾 '\n\n');
   /// 0 = 无安全边界。
   int _safeCut(String text) {
@@ -111,6 +116,18 @@ class _FrozenTailMarkdownState extends State<FrozenTailMarkdown> {
   @override
   Widget build(BuildContext context) {
     final data = widget.data;
+
+    // 主题切换检测: 样式参数变了 → 冻结实例与复用缓存整体作废 (一次性的
+    // 全量重建尖峰, 换取切换后颜色正确; 冻结会在后续流式 tick 里自然推进)。
+    if (_lastInk != null &&
+        (_lastInk != widget.ink || _lastCodeBg != widget.codeBg)) {
+      _frozen = '';
+      _frozenWidget = null;
+      _lastData = null;
+      _lastResult = null;
+    }
+    _lastInk = widget.ink;
+    _lastCodeBg = widget.codeBg;
 
     // 终态: 整段一次渲染并清空冻结 — 输出与全文单文档渲染完全一致。
     if (!widget.isLive) {

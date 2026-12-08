@@ -1,3 +1,5 @@
+import '../../core/logging/app_logger.dart';
+
 /// 工作区类型
 enum WorkspaceKind {
   local('local'),
@@ -58,10 +60,20 @@ class Workspace {
   static List<Workspace> parseList(Map<String, dynamic> bootstrapResponse) {
     final result = bootstrapResponse['result'] as Map<String, dynamic>?;
     final workspacesJson = result?['workspaces'] as List<dynamic>? ?? [];
-    return workspacesJson
+    final list = workspacesJson
         .map((e) => Workspace.fromJson(e as Map<String, dynamic>))
         .where((w) => w.workspaceKey.isNotEmpty)
         .toList();
+    // 诊断用: 4.0 桌面端 bootstrap 形状可能与旧版不同 (字段名/层级变化),
+    // 列表为空时把原始形状打到日志, 便于定位而不是只看到「暂无可用工作区」。
+    if (list.isEmpty) {
+      appLog.w(
+        '[Workspace] bootstrap 未解析出工作区 '
+        '(resultKeys=${result?.keys.toList()}, '
+        'workspacesJson=${workspacesJson.length})',
+      );
+    }
+    return list;
   }
 
   /// 从 bootstrap 响应解析任务列表
@@ -242,3 +254,4 @@ enum AgentMode {
   final String description;
   const AgentMode(this.value, this.displayName, this.description);
 }
+

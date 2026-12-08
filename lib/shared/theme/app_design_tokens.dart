@@ -70,6 +70,12 @@ class AppColors {
   /// 危险容器背景 (~12% alpha)
   static const Color dangerContainer = Color(0x1FEF4444);
 
+  // ── 能量环状态色 (灵动岛包抱环正常态, 占用 < 70% 时) ──
+  /// 上下文环 — 比 accent 亮一档 (环带小面积, 亮色更醒目)
+  static const Color gaugeCtx = Color(0xFF6BA3FF);
+  /// 套餐环 — 比 success 深一档 (浅色背景下更可读)
+  static const Color gaugeQuota = Color(0xFF34C273);
+
   // ── 深色主题 (主场, 采纳 Linear 深色质感) ──
   //
   // 核心原则 (Linear): 深色表面用半透明白叠加, 不用实色;
