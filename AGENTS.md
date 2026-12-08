@@ -18,6 +18,8 @@
 - **流程**：递增 pubspec 版本 → `tool/build_tipa.sh` → 验包（未签名 / id / 版本 / MinimumOSVersion / 凭据模式扫描）→ commit → `git push fork ios` → `gh release create ios-v<ver> dist/zcode-<ver>.tipa dist/zcode-<ver>.ipa`。**两种后缀都要上传**（用户 2026-12-08 要求）。
 - **标签必须用 `ios-v<ver>`**：`v<ver>` 是上游 Android 的发布标签（fork 已带 v1.1.0~v1.4.3），裸 `v1.2.0` 会与 Android 版撞名。
 - **发布前必须用干净检出验证可构建**：`git worktree add --detach <tmp> HEAD && cd <tmp> && flutter pub get && tool/build_tipa.sh`。教训（2026-12-08）：`.gitignore` 里未锚定的 `linux/` 把 `third_party/file_picker/lib/src/linux/` 排除出提交，已推送的分支克隆后**任何平台都构建失败**（Flutter 插件注册表引用全平台 Dart 插件类）；规则已锚定为 `/linux/`。新增忽略规则时用 `git status --ignored` 核对 `third_party/`。
+- **Xcode 工程版本行随提交一起递增**：`tool/build_tipa.sh` 会把 pubspec 的版本注入 `project.pbxproj` 的 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`（每个 target 配置两行，共 16 行）。把这 16 行一并提交，再从该提交做干净构建——否则仓库里的工程版本落后于 pubspec。
+- **验包判据（1.2.1 起实测）**：本地编译的组件（Runner、Widgets 扩展、插件框架）**完全未签名**，引擎自带的三个框架是 ad-hoc——两者都合规，任何组件带 `TeamIdentifier` 才算失败。原生二进制里有 Xcode 记录的 pub-cache / DerivedData 编译路径（含主目录名，属正常），Dart 快照与资源文件里不得出现本机路径。泛化的 `d_[A-Za-z0-9]{20,}` 会撞上 C++/Swift 符号修饰名和图标字体的字形名，只扫 Dart 侧；已知个人标识用精确匹配扫全部文件。
 - **简介**：首页 `README.md` 即 iOS 版简介（原 `README-ios.md` 已并入）；改动功能描述前先在源码里核对，只写能对应到实现的能力。仓库描述同步用 `gh repo edit huiyi9420/zcode-app --description`。
 
 ### iOS 前置状态（2026-10-06 勘察）
@@ -62,6 +64,14 @@ dart run flutter_launcher_icons
 
 Flutter 装好后建议放 PATH 并同步更新本文件。
 
+**跑任何 flutter / dart 命令前先导出镜像环境变量**，否则 `pub get` 会重新解析依赖，`pubspec.lock` 出现几十个包的版本漂移（2026-12-08 曾被误提交一次）：
+
+```bash
+export PATH="/Users/zhaolulu/development/flutter/bin:$PATH" \
+       PUB_HOSTED_URL=https://pub.flutter-io.cn \
+       FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+```
+
 ## 架构（速览，细节看 CLAUDE.md）
 
 ```
@@ -69,18 +79,23 @@ UI (features/*/screens) → Riverpod 手写 providers → Repositories → Relay
 ```
 
 - Riverpod 2.x **纯手写**，无 codegen；`freezed`/`json_serializable`/`riverpod_generator` 声明了但未启用，模型是手写纯 Dart。
-- `lib/core/relay/`（relay_client / rpc_codec）是心脏：**桌面端 4.2 起为 `wss://host/api/v1/remote/ws2?token=&mid=` 账号握手（`auth_init{device_sid, meta, client_ts}`，无 HMAC；心跳 `pair_status_query`）+ 自描述二进制 RPC 帧**。改协议代码前先读 `docs/v4-API协议规格.md` / `docs/v4-wire-format.md`（`docs/API协议规格.md` 是 v3 时代的历史规格），改完用 `tool/relay_probe.dart` 等探针实测并回写文档。
-- 4.2 账号链路：`lib/core/network/zcode_account_api.dart`（authorize → exchangeToken → listDevices → issueTerminalToken）→ `RelayConfig.forAccount`。连接稳定性策略在 `lib/core/network/reconnect_policy.dart`（退避 + 抖动、鉴权类失败即停、网络恢复立即重连，单测 `test/reconnect_policy_test.dart`）。
+- `lib/core/relay/`（relay_client / rpc_codec）是心脏：**桌面端 3.16 起（4.x 相同）为 `wss://host/api/v1/remote/ws2?token=&mid=` 账号握手（`auth_init{device_sid, meta, client_ts}`，无 HMAC；心跳 `pair_status_query`）+ 自描述二进制 RPC 帧**。改协议代码前先读 `docs/v4-API协议规格.md` / `docs/v4-wire-format.md` / `docs/v4-账号登录与扫码配对.md`（`docs/API协议规格.md` 是 v3 时代的历史规格），改完用 `tool/relay_probe.dart` 等探针实测并回写文档。
+- 4.2 账号链路：`lib/core/network/zcode_account_api.dart`（authorize → exchangeToken → listDevices → issueTerminalToken）→ `RelayConfig.forAccount`。连接稳定性策略在 `lib/core/network/reconnect_policy.dart`（退避 + 抖动、鉴权类失败即停、网络恢复立即重连，单测 `test/reconnect_policy_test.dart`）。**`WorkspaceListNotifier.load()` 把连接异常存进 `AsyncValue.error` 而不抛出**——读连接失败原因要从 `ref.read(workspaceListProvider).error` 取（`asHandshakeFailure`），只看 `valueOrNull` 会把一切失败显示成「暂无可用工作区」。
 
 ## CLAUDE.md 已过时的点（以本文件与代码为准）
 
 - `tool/probe25.dart` 已不存在；现行探针是 `relay_probe.dart`、`dump_index_frames.dart`、`extract_history_pair.dart`、`proto_report.dart`、`show_plugin_rpc.dart`。
 - `lib/features/` 现为 `agent / auth / chat / git / search / settings`（无 workspace、skills 目录，新增了 agent 与 git 业务域——git 工具页走独立 RPC 通道，参数需数组包裹，见 git log a168821）。
 - 文档树新增 `docs/v4-*` 与 `docs/网页端逆向.md`，协议可能在向 v4 演进。
+- **与上游 main 的关系（2026-12-08 核对）**：本分支从上游 `f4a3b42` 分出，之后上游 main 又走了 40+ 个提交。协议层（`zcode_account_api.dart`、`RelayConfig`、`relay_client.dart`、`workspace.dart` 模型、`app_providers.dart` 的 `WorkspaceListNotifier`、`chat_provider.dart`）已与上游 main 对齐——上游作者在日常使用中实测桌面端 3.16～3.17.2，**改协议层之前先 `git fetch origin` 对照 `origin/main`**，上游有的修复直接移植，不要凭桌面端 bundle 自己推。UI 层两边各有对方没有的功能（上游：项目文件树、使用统计页、抽屉分组；本分支：灵动岛、内置浏览器、Mermaid），整体合并是另一件事，不要顺手带进来。
+- **3.16+ 的工作区/任务列表**：bootstrap 与 workspace-list 推送只给活跃工作区、**不含 tasks**；项目列表与全局任务库靠 `window-project.readTree`（`WorkspaceListNotifier._refreshTreeTasks`，bridge 就绪后自动补拉）。跨工作区打开会话必须在 bridge-open 里带 `taskId + taskHostId` 或 `project:{projectId, hostId}`（`ChatNotifier._bridgeNavigation`），裸 `workspaceKey` 只对桌面端当前窗口里已打开的工作区有效。
+- **无凭据时怎么验证连接链路**：`test/relay_handshake_wire_test.dart` 用本地模拟 ws2 中继在真实 WebSocket 上驱动 `RelayClient`（握手、拒绝、waiting、心跳帧、bootstrap），`test/workspace_list_notifier_test.dart` 用假中继验证 readTree 合并。改 `relay_client.dart` 的握手或 `WorkspaceListNotifier` 后跟着改这两个文件。
 
 ## 硬约束（摘自 CLAUDE.md，仍然成立）
 
-- **登录走账号认证（桌面端 4.2 起）**：App 内 OAuth 登录智谱账号 → 选择设备 → 用账号 JWT 调 `/api/v1/remote/*` 换短时 terminal token 连 ws2。旧的「导入 `/remote/v3` URL + hash」链路已退役（4.2 服务端不再接受 hash 凭据，`connections_screen.dart` 明确抛 UnsupportedError）。
+- **登录走账号认证（桌面端 3.16 起，4.x 相同）**，两条路径（`lib/features/auth/connect_device.dart`）：① 账号登录 → 设备选择页点选；② **扫码连接**——扫桌面端「远程控制」二维码（`/remote/v4?sid=&mid=&name=&app_version=`，**无 hash**），未登录先授权再接力连接。两条路径最终都用账号 JWT 调 `/api/v1/remote/*` 换短时 terminal token 连 ws2。旧的「v3 URL + hash」HMAC 链路已退役。
+- **设备列表按账号隔离**：桌面端只在打开「远程控制」时上报设备（`POST /api/v1/remote/device`）。「账号登录后提示没有桌面端设备」先查 App 登录的账号体系/账号是否与桌面端一致——设备选择页页首显示当前登录身份，空状态给出扫码与切换账号两条出路。本机排查入口：桌面端 `~/.zcode/v2/setting.json` 的 `providerFamilyDomain` 与 `webRemoteControlRelayV2Device`、`~/.zcode/v2/logs/<日期>.log` 的 `[web-remote-control] V2 device state`。**桌面端凭据库是加密的，不能拿来当在线探针**（直接 Bearer 调用返回 401），协议结论以桌面端 bundle 为准。
+- 协议细节与未验证项见 `docs/v4-账号登录与扫码配对.md`。**两套终端链路不要混**：App 走账号链路 ws2——`auth_init` 不带 `role`、没有挑战应答，`pair_status_query` 带 `device_sid`（与上游 Android 版实测形态一致）；带 `hash`+`t` 的旧链路（`wss://zcode.z.ai/ws`、`auth_challenge`/`auth_response`）只剩网页版在用，桌面端 4.2 已无此代码。桌面端 bundle 里的 `strictObject` 是**设备角色**自己发包前的校验，不能拿来改终端的帧（曾据此误删 `pair_status_query` 的 `device_sid`）。握手阶段的 `error` 帧与 `pair_status=waiting` 由 `lib/core/relay/relay_auth_error.dart` 归类（`RelayAuthException` = 立即停手，不进重连）。
 - 业务操作全部走 WS + RPC。REST 仅用于账号、设备列表与签发 token（`zcode_account_api.dart`）；不要假设 `ZcodeApiClient` 的其余 REST 端点可用。
 - 桌面 Host 必须在线；APP 用独立 device_sid，否则会踢掉桌面端。
 - `tool/session*.json`、`tool/captures/` 含真实凭据，已 gitignore，**严禁提交**。

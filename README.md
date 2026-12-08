@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 > [!IMPORTANT]
-> 本仓库是 [by-yitong/zcode-app](https://github.com/by-yitong/zcode-app)（Android 原版）的 **iOS 适配分支**。默认分支 `ios` 在原版基础上补齐 iPhone / iPad 支持，并跟进 ZCode 桌面端 4.2 的账号登录协议。
+> 本仓库是 [by-yitong/zcode-app](https://github.com/by-yitong/zcode-app)（Android 原版）的 **iOS 适配分支**。默认分支 `ios` 在原版基础上补齐 iPhone / iPad 支持，协议层与上游 Android 版保持对齐（桌面端 3.16 起的账号登录与中继协议）。
 
 ZCode（zcode.z.ai）是智谱 AI 的 AI 编程助手。本 App 是它的**移动端瘦客户端**：自身不做 AI 推理和文件读写，而是通过 WebSocket + RPC 中继，把命令转发到一台在线的 **ZCode 桌面端**，再流式渲染结果。
 
@@ -30,8 +30,10 @@ ZCode（zcode.z.ai）是智谱 AI 的 AI 编程助手。本 App 是它的**移�
 |------|------|
 | 📱 **iOS 适配** | 完整 iOS 工程，支持 iPhone 与 iPad；灵动岛几何按机型自适应 |
 | 🌀 **灵动岛 / 锁屏实况** | 前台：环抱灵动岛显示上下文占用与套餐用量。后台：灵动岛与锁屏显示当前任务名和最新输出，长按展开，点击直达会话 |
-| 🔐 **账号登录** | 内嵌浏览器登录智谱账号，再选择已登录的桌面端设备（桌面端 4.2 协议） |
+| 🔐 **账号登录** | 内嵌浏览器登录智谱账号，再选择已登录的桌面端设备（桌面端 3.16 起的协议） |
+| 🔗 **扫码连接** | 扫桌面端「远程控制」里的二维码，直接连那一台（未登录时先完成账号授权） |
 | 💬 **对话** | 流式回复、变更前确认 / 自动编辑两种模式、`/` 命令面板、模型选择 |
+| 🗂 **项目与会话** | 项目列表与历史会话取自桌面端的项目库，未在桌面端当前窗口里打开的项目和会话也能直接进入 |
 | 🌊 **工作流进度** | 桌面端工作流的步骤与当前进度可视化 |
 | 🖼️ **文件预览** | Markdown 渲染，支持 Mermaid 图（离线渲染） |
 | 🌐 **内置浏览器** | 会话内链接在 App 内打开，支持回退、加载进度和跳转 Safari |
@@ -45,12 +47,14 @@ ZCode（zcode.z.ai）是智谱 AI 的 AI 编程助手。本 App 是它的**移�
 
 ## 🚀 首次使用
 
-桌面端 4.2 起，远程连接改用**账号认证**，旧的「粘贴连接地址 / 扫码」入口已停用。
+桌面端 3.16 起，远程连接改用**账号认证**。App 与桌面端登录的必须是**同一个账号**：桌面端用 BigModel 登录，App 就选 BigModel 并登录同一个账号。账号不一致时，App 里看不到任何设备。
 
-1. 在 ZCode 桌面端登录智谱账号，并保持在线。
-2. 打开 App，进入**账号登录**，在内嵌浏览器里登录同一个智谱账号。
-3. 在**设备选择**页选中你的桌面端。
-4. 选择工作区，开始对话。
+在桌面端登录并打开「远程控制」，然后在 App 里二选一：
+
+- **账号登录**：选择账号体系并授权 → 在设备列表里点选你的电脑。
+- **扫码连接**：扫桌面端「远程控制」里的二维码。未登录时会先跳到账号授权，授权完成自动连接。
+
+设备列表为空时，页首会显示 App 当前登录的账号，可直接切换账号或改用扫码。带 `hash` 的旧版二维码属于另一套链路，对 3.16 及以上的桌面端无效；请扫桌面端当前显示的二维码。
 
 ## 🛠️ 从源码构建
 
@@ -74,7 +78,7 @@ tool/build_tipa.sh   # 产出 dist/zcode-<版本>.tipa 与 dist/zcode-<版本>.i
 
 - 跨平台通用的连接稳定性修复已单独提交给上游：[by-yitong/zcode-app#2](https://github.com/by-yitong/zcode-app/pull/2)。
 - iOS 发布使用 `ios-v<版本>` 标签。`v<版本>` 标签属于上游的 Android 版本。
-- 协议细节见 `docs/`：`v4-API协议规格.md`、`v4-wire-format.md`、`API协议规格.md`、`网页端逆向.md`。Android 原版说明见[上游 README](https://github.com/by-yitong/zcode-app#readme)。
+- 协议细节见 `docs/`：`v4-API协议规格.md`、`v4-wire-format.md`、`API协议规格.md`、`网页端逆向.md`、`v4-账号登录与扫码配对.md`。Android 原版说明见[上游 README](https://github.com/by-yitong/zcode-app#readme)。
 
 ## ⚠️ 说明
 
