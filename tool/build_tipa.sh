@@ -1,16 +1,18 @@
 #!/bin/bash
-# 一键打未签名 .tipa — 语义化版本隔离构建
+# 一键打未签名 iOS 包 — 同一包体产出 .tipa 与 .ipa 两种后缀
 #
 # 版本规则 (2026-10-07 用户定): 从 1.0.0 起用三段语义化版本 (主.次.修订),
-# 不再带 "+构建号" 后缀; 每次打包迭代前先在 pubspec.yaml 递增版本号,
-# 保证 TrollStore 各版本并存可回滚。同名重建包归档时自动加 -HHMM 时间戳。
+# 不带 "+构建号" 后缀; 每次打包迭代前先在 pubspec.yaml 递增版本号。
+# 同名重建包归档时自动加 -HHMM 时间戳, 历史版本永不清除 (旧包仍在 dist/ 可回滚)。
 #
 # 用法: tool/build_tipa.sh
 # 效果 (由 pubspec.yaml 的 version 驱动):
-#   - 显示名:     ZCode <ver>               如 ZCode 1.0.0
-#   - Bundle ID:  ai.zcode.zcodeapp.v<ver>  如 ai.zcode.zcodeapp.v1_0_0
-#     (与 Widget 扩展 .widgets 后缀联动; id 不同 → TrollStore 并存不覆盖)
-#   - 产物:       dist/zcode-<ver>.tipa (同名已存在时追加 -HHMM, 保留历史)
+#   - 显示名:     ZCode               恒定, 不携带版本号
+#   - Bundle ID:  ai.zcode.zcodeapp   恒定 (覆盖安装, 数据容器共享);
+#                 Widget 扩展联动为 ai.zcode.zcodeapp.widgets
+#   - 产物:       dist/zcode-<ver>.tipa   TrollStore 约定后缀
+#                 dist/zcode-<ver>.ipa    标准后缀 (越狱安装 / 自行重签)
+#                 两者逐字节相同 (cp); 同名已存在时追加 -HHMM
 # 构建: flutter build ios --release --no-codesign (镜像 env 内置)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -49,8 +51,14 @@ plistlib.dump(d, open(p, 'wb'))
 PY
 echo "▸ 工程注入完成"
 
-# ── 3. 构建 ───────────────────────────────────────────────
-"$FLUTTER" build ios --release --no-codesign 2>&1 | tail -2
+# ── 3. 构建 (完整日志落 build/ios-build.log, 失败时回显尾部) ─
+mkdir -p build
+if ! "$FLUTTER" build ios --release --no-codesign > build/ios-build.log 2>&1; then
+  tail -40 build/ios-build.log
+  echo "❌ 构建失败, 完整日志: build/ios-build.log"
+  exit 1
+fi
+tail -2 build/ios-build.log
 
 # ── 4. 校验产物关键值 ─────────────────────────────────────
 python3 - "$BUNDLE_ID" "$DISPLAY" <<'PY'
@@ -64,14 +72,15 @@ assert ext['CFBundleIdentifier'] == want + '.widgets', f"扩展 id 错误: {ext[
 print(f"▸ 校验通过: {want} (+widgets), {disp}")
 PY
 
-# ── 5. 归档 (历史版本永不清除, 同名重建加时间戳) ──────────
+# ── 5. 归档: 同一包体两种后缀 (同名重建加时间戳, 历史版本永不清除) ──
 mkdir -p dist
-OUT="dist/zcode-${VER}.tipa"
-if [ -e "$OUT" ]; then
-  STAMP=$(date +%H%M)
-  OUT="dist/zcode-${VER}-${STAMP}.tipa"
+BASE="zcode-${VER}"
+if [ -e "dist/${BASE}.tipa" ] || [ -e "dist/${BASE}.ipa" ]; then
+  BASE="zcode-${VER}-$(date +%H%M)"
 fi
 STAGE=$(mktemp -d)/Payload
 ditto build/ios/iphoneos/Runner.app "$STAGE/Runner.app"
-(cd "$(dirname "$STAGE")" && ditto -c -k --sequesterRsrc --keepParent Payload "$OLDPWD/$OUT")
-echo "✅ $OUT ($(du -h "$OUT" | cut -f1)) | 显示名 ${DISPLAY} | 已装版本互不覆盖, 旧包仍在 dist/ 可随时回滚"
+(cd "$(dirname "$STAGE")" && ditto -c -k --sequesterRsrc --keepParent Payload "$OLDPWD/dist/${BASE}.tipa")
+cp "dist/${BASE}.tipa" "dist/${BASE}.ipa"
+echo "✅ dist/${BASE}.tipa + dist/${BASE}.ipa ($(du -h "dist/${BASE}.tipa" | cut -f1))"
+echo "   显示名 ${DISPLAY} | id ${BUNDLE_ID} (覆盖安装, 旧包仍在 dist/ 可回滚)"
