@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../data/models/zcode_account.dart';
+import 'zcode_account_api.dart';
 
 /// 登录身份的可读描述 (设备选择页 / 失败提示里显示「当前登录的是谁」)。
 ///
@@ -10,6 +11,9 @@ class AccountIdentity {
   /// 账号体系名: Z.ai / BigModel
   final String providerLabel;
 
+  /// 账号体系的线上标识 ('zai' / 'bigmodel'); 旧登录没记录时为 null
+  final String? provider;
+
   /// 昵称 / 用户名 / 邮箱 / 手机号 (都没有时为 null)
   final String? name;
 
@@ -18,9 +22,17 @@ class AccountIdentity {
 
   const AccountIdentity({
     required this.providerLabel,
+    this.provider,
     this.name,
     this.id,
   });
+
+  /// 对应的账号体系; 没记录或无法识别时为 null
+  OAuthProvider? get oauthProvider => switch (provider) {
+    'zai' => OAuthProvider.zai,
+    'bigmodel' => OAuthProvider.bigmodel,
+    _ => null,
+  };
 
   /// 一行摘要: 「BigModel · 张三 · ID …9017」
   String get summary {
@@ -84,10 +96,33 @@ AccountIdentity describeAccount(ZcodeAccount account) {
       ]);
   return AccountIdentity(
     providerLabel: providerLabelOf(provider),
+    provider: provider == 'zai' || provider == 'bigmodel' ? provider : null,
     name: _maskContact(name ?? contact),
     id: id,
   );
 }
+
+/// 登录凭据 (JWT) 的过期时间; 声明缺失或无法解析时为 null。
+///
+/// 只解码 payload 的 exp, 不校验签名。
+DateTime? jwtExpiry(String jwt) {
+  final exp = jwtClaims(jwt)['exp'];
+  if (exp is! num || !exp.isFinite || exp <= 0) return null;
+  return DateTime.fromMillisecondsSinceEpoch(exp.toInt() * 1000, isUtc: true);
+}
+
+/// 登录凭据状态的一句话描述 (诊断信息用): 有效至 … / 已过期 / 未知
+String describeJwtExpiry(String jwt, {DateTime? now}) {
+  final at = jwtExpiry(jwt);
+  if (at == null) return '未知有效期';
+  final local = at.toLocal();
+  final stamp =
+      '${local.year}-${_two(local.month)}-${_two(local.day)} '
+      '${_two(local.hour)}:${_two(local.minute)}';
+  return local.isAfter(now ?? DateTime.now()) ? '有效至 $stamp' : '已过期 ($stamp)';
+}
+
+String _two(int v) => v.toString().padLeft(2, '0');
 
 /// JWT payload 声明 (不校验签名, 仅解码; 非法输入返回空表)。
 ///

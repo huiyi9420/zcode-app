@@ -106,6 +106,8 @@ AppColors.dangerContainer   // ~12% alpha 填充, 已预调
 - **空/错态** —— 图标在圆角方块里 + 标题 + 副标题 + 可选行动按钮,居中。见 `AppEmptyState`。不要每个屏自己拼。
 - **悬浮元素** —— 用真毛玻璃(`BackdropFilter` + blur),见 `GlassAppBar`。不要用半透明 `Container` 假装。
 - **代码块** —— 走 `CodeHighlightView`,GitHub 配色,语言自动别名。
+- **彩色底横幅里的按钮** —— `errorContainer` 这类彩色底上,`TextButton` / `IconButton` 显式给 `foregroundColor` / `iconColor` / `color` = 对应的 `on…Container`。默认的 `primary` 压在红底上看不清(模拟器截图才会暴露)。
+- **标识尾号不拆行** —— 窄横幅里的「ID …001234」会被断行算法在「…」后面拆成两行。界面显示时套 `keepIdUnbroken()`(`lib/features/auth/connect_failure.dart`);复制出去的诊断文本保持原样。
 
 ---
 

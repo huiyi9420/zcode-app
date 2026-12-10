@@ -77,6 +77,52 @@ class RemoteDevice {
   }
 }
 
+/// 一次设备列表查询的完整结果 (GET /api/v1/remote/device)。
+///
+/// 除了设备本身, 还记下服务器是怎么答的 —— 「列表为空」要分得清是账号名下
+/// 真的没有设备, 还是返回了意料之外的形状。
+class DeviceListResult {
+  final List<RemoteDevice> devices;
+
+  /// HTTP 状态码
+  final int? httpStatus;
+
+  /// 统一包装里的业务码 (裸响应没有包装时为 null)
+  final num? code;
+
+  /// `data` 的实际形状: `list` / `null` / `object` / `string` / 其它类型名
+  final String dataKind;
+
+  /// 服务器那个数组里的条数。与 [devices] 不一致, 说明有记录不是对象、被丢了 ——
+  /// 「服务器返回 0 台」这句话必须按它说, 不能按解析结果说。
+  final int rawCount;
+
+  /// 有记录没解析成设备 (不是对象)
+  bool get hasDroppedRecords => rawCount != devices.length;
+  const DeviceListResult({
+    required this.devices,
+    required this.httpStatus,
+    required this.code,
+    required this.dataKind,
+    required this.rawCount,
+  });
+
+  /// `data` 不是设备数组 —— 形状与桌面端 bundle 里的 schema 不一致
+  bool get shapeUnexpected => dataKind != 'list';
+
+  /// 给人看的一行摘要 (诊断信息用)
+  String get summary {
+    final buf = StringBuffer(
+      'HTTP ${httpStatus ?? '-'} · code=${code ?? '-'} · ${devices.length} 台',
+    );
+    if (shapeUnexpected) buf.write(' (data=$dataKind)');
+    if (hasDroppedRecords) {
+      buf.write(' (服务器返回 $rawCount 条, 其中 ${rawCount - devices.length} 条不是设备记录)');
+    }
+    return buf.toString();
+  }
+}
+
 /// 短时 terminal token (POST /api/v1/remote/token)
 class TerminalToken {
   /// 22 字符短时票, 形如 ^[A-Za-z0-9_-]{21}[AQgw]$
@@ -197,13 +243,41 @@ class ZcodeAccountApi {
     return _parseTokenSet(_unwrap(resp));
   }
 
-  /// 已配对设备列表 (GET /api/v1/remote/device)
+  /// 已配对设备列表 (GET /api/v1/remote/device)。
+  ///
+  /// 形状与 schema 不符时抛异常; 要保留「服务器怎么答的」用 [listDevicesDetailed]。
   Future<List<RemoteDevice>> listDevices({String? jwtOverride}) async {
+    final result = await listDevicesDetailed(jwtOverride: jwtOverride);
+    if (result.shapeUnexpected) {
+      throw Exception('listDevices 响应格式异常: data=${result.dataKind}');
+    }
+    return result.devices;
+  }
+
+  /// 已配对设备列表 + 响应摘要。
+  ///
+  /// 桌面端 bundle 的 schema: `{code:0, msg, data:[{device_sid, device_mid,
+  /// online, created_at, meta}]}`。`data` 是数组才算正常; 是 null 或对象时
+  /// 不抛异常, devices 为空并记下 [DeviceListResult.dataKind], 由界面如实说明。
+  /// 401 与 code≠0 仍然抛 (登录过期 / 服务端拒绝不是「空列表」)。
+  Future<DeviceListResult> listDevicesDetailed({String? jwtOverride}) async {
     final resp = await _get(
       '/api/v1/remote/device',
       options: _auth(jwtOverride),
     );
-    final data = _unwrap(resp);
+    // 显式判一次: 拦截器/适配层直接以 401 结算的响应不经过 dio 的状态校验
+    if (resp.statusCode == 401) {
+      throw AccountAuthExpiredException('HTTP 401: ${resp.requestOptions.uri}');
+    }
+    final body = resp.data;
+    dynamic data = body;
+    num? code;
+    if (body is Map && body.containsKey('code')) {
+      code = _codeOf(body['code']);
+      _throwIfCodeFailed(body);
+      // 不走 _unwrap 的 `data ?? body` 回落: data 为 null 就如实是 null
+      data = body['data'];
+    }
     final List<dynamic>? list;
     if (data is List) {
       list = data;
@@ -213,14 +287,29 @@ class ZcodeAccountApi {
     } else {
       list = null;
     }
-    if (list == null) {
-      throw Exception('listDevices 响应格式异常: ${data.runtimeType}');
-    }
-    return list
-        .whereType<Map>()
-        .map((m) => RemoteDevice.fromJson(Map<String, dynamic>.from(m)))
-        .toList();
+    return DeviceListResult(
+      devices:
+          list
+              ?.whereType<Map>()
+              .map((m) => RemoteDevice.fromJson(Map<String, dynamic>.from(m)))
+              .toList() ??
+          const [],
+      httpStatus: resp.statusCode,
+      code: code,
+      dataKind: list != null ? 'list' : _dataKindName(data),
+      rawCount: list?.length ?? 0,
+    );
   }
+
+  /// `data` 的形状名 (给人与诊断信息看): null / object / string / number / boolean
+  static String _dataKindName(dynamic data) => switch (data) {
+    null => 'null',
+    Map() => 'object',
+    String() => 'string',
+    num() => 'number',
+    bool() => 'boolean',
+    _ => data.runtimeType.toString(),
+  };
 
   /// 换取短时 terminal token (POST /api/v1/remote/token, role=terminal)
   ///
@@ -296,16 +385,25 @@ class ZcodeAccountApi {
     }
     final body = resp.data;
     if (body is Map && body.containsKey('code')) {
-      final code = body['code'];
-      if (code is num && code != 0) {
-        throw Exception('${body['msg'] ?? '未知错误'} (code=$code)');
-      }
-      if (code is String && code != '0') {
-        throw Exception('${body['msg'] ?? '未知错误'} (code=$code)');
-      }
+      _throwIfCodeFailed(body);
       return body['data'] ?? body;
     }
     return body;
+  }
+
+  /// 统一包装的业务码: 数字原样, 数字字符串转数字, 其它为 null
+  static num? _codeOf(dynamic code) =>
+      code is num ? code : num.tryParse('$code');
+
+  /// code≠0 即失败: 数字按数值比, 字符串按字面比 (与旧实现同文案)
+  static void _throwIfCodeFailed(Map<dynamic, dynamic> body) {
+    final code = body['code'];
+    final failed = code is num
+        ? code != 0
+        : code is String && code != '0';
+    if (failed) {
+      throw Exception('${body['msg'] ?? '未知错误'} (code=$code)');
+    }
   }
 
   ZcodeTokenSet _parseTokenSet(dynamic node) {

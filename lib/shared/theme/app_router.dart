@@ -5,8 +5,10 @@ import 'package:go_router/go_router.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/relay/relay_auth_error.dart';
 import '../../features/auth/connect_device.dart';
+import '../../features/auth/connect_failure.dart';
 import '../../features/auth/screens/login_screen.dart';
 import '../../features/auth/screens/account_login_screen.dart';
+import '../../features/auth/screens/connect_failure_view.dart';
 import '../../features/auth/screens/device_picker_screen.dart';
 import '../../features/chat/screens/usage_page.dart';
 import '../../features/auth/screens/splash_screen.dart';
@@ -128,6 +130,9 @@ class HomeRedirectScreen extends ConsumerStatefulWidget {
 class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
   String? _error;
 
+  /// 握手失败的定性 (「重新登录 / 切换账号」据此决定先摆哪个账号体系)
+  ConnectFailure? _failure;
+
   @override
   void initState() {
     super.initState();
@@ -136,7 +141,10 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
 
   Future<void> _resolve() async {
     if (!mounted) return;
-    setState(() => _error = null);
+    setState(() {
+      _error = null;
+      _failure = null;
+    });
 
     // 未登录 → 登录页
     final session = ref.read(sessionProvider).valueOrNull;
@@ -158,8 +166,21 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
         ref.read(workspaceListProvider).error,
       );
       if (handshake != null) {
-        setState(() => _error = handshake.message);
+        final failure = explainConnectFailure(
+          handshake,
+          evidence: ref.read(connectEvidenceProvider),
+        );
+        setState(() {
+          _error = failure.message;
+          _failure = failure;
+        });
         return;
+      }
+      // 握手过了: 「换账号后的再试」到此为止, 之后同一台的失败另算
+      final evidence = ref.read(connectEvidenceProvider);
+      if (evidence?.afterProviderSwitch == true) {
+        ref.read(connectEvidenceProvider.notifier).state =
+            evidence!.withoutProviderSwitchFlag;
       }
       final entry = await pickEntryWorkspace(workspaces ?? const []);
       if (!mounted) return;
@@ -207,56 +228,20 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
               )
             : Padding(
                 padding: const EdgeInsets.all(AppSpacing.xl),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(
-                      Icons.cloud_off_rounded,
-                      size: 48,
-                      color: Colors.white38,
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      _error!,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white60,
-                        fontSize: AppTextSizes.bodySm,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    FilledButton.icon(
-                      onPressed: _resolve,
-                      icon: const Icon(Icons.refresh_rounded, size: 18),
-                      label: const Text('重试'),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        TextButton.icon(
-                          onPressed: () => context.go(AppRoutes.devicePicker),
-                          icon: const Icon(Icons.devices_rounded, size: 18),
-                          label: const Text(
-                            '选择设备',
-                            style: TextStyle(color: Colors.white54),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: () async {
-                            await switchAccount(ref);
-                            if (context.mounted) {
-                              context.go(AppRoutes.accountLogin);
-                            }
-                          },
-                          child: const Text(
-                            '重新登录 / 切换账号',
-                            style: TextStyle(color: Colors.white54),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
+                child: ConnectFailureView(
+                  message: _error!,
+                  failure: _failure ?? genericReloginFailure,
+                  evidence: ref.watch(connectEvidenceProvider),
+                  onRetry: _resolve,
+                  onPickDevice: () => context.go(AppRoutes.devicePicker),
+                  onRescan: () => context.go(AppRoutes.login),
+                  // 扫码 / 粘贴来源的失败带着完整目标: 换账号后自动回到那一台
+                  onSwitchAccount: () => switchAccountAndRetry(
+                    context,
+                    ref,
+                    failure: _failure ?? genericReloginFailure,
+                    evidence: ref.read(connectEvidenceProvider),
+                  ),
                 ),
               ),
       ),

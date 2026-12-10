@@ -4,12 +4,14 @@ import 'package:go_router/go_router.dart';
 
 import '../../../../core/logging/app_logger.dart';
 import '../../../../core/network/zcode_account_api.dart';
+import '../../../../core/network/zcode_account_identity.dart';
 import '../../../../core/relay/relay_auth_error.dart';
 import '../../../../shared/entry_workspace.dart';
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
 import '../../../providers/app_providers.dart';
 import '../connect_device.dart';
+import '../connect_failure.dart';
 
 /// 启动页 — 黑底 + Z logo,与原生 launch_background.xml 无缝衔接。
 /// 检查 session → 连接 relay → 加载工作区 → 进入主页。
@@ -84,10 +86,13 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   /// - 只有恢复到账号凭据 (jwt 非空) 才检查; 无账号的直连会话跳过, 走现有流程。
   /// - listDevices 短超时 (5 秒) 按当前 session.deviceSid 匹配:
   ///   - 匹配到且 online == false → 不再尝试连接, 直接回设备列表页
-  ///     (列表自带在线绿点, 用户选在线设备), 避免"连接中"挂到超时。
+  ///     (列表自带在线状态点, 用户选在线设备), 避免"连接中"挂到超时。
   ///   - 匹配到且 online == true → 走现有 _connectRelay。
   ///   - 超时 / 接口异常 / 没匹配到 → 全部 fail-open, 走现有 _connectRelay
   ///     (预判本身绝不能卡住启动)。
+  ///
+  /// 这次查到的「设备列表怎么看这台桌面端」留作本次连接的旁证: 之后握手
+  /// 被拒或超时时, 要把列表证据和握手结果合起来才能说准原因。
   Future<void> _connectRelayWithDevicePrecheck(String deviceSid) async {
     if (!mounted) return;
     try {
@@ -95,20 +100,49 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       if (!mounted) return;
       if (account != null && account.jwt.isNotEmpty) {
         setState(() => _status = '正在连接服务器...');
-        final devices = await ZcodeAccountApi()
-            .listDevices(jwtOverride: account.jwt)
+        final result = await ZcodeAccountApi()
+            .listDevicesDetailed(jwtOverride: account.jwt)
             .timeout(const Duration(seconds: 5));
         if (!mounted) return;
         RemoteDevice? target;
-        for (final device in devices) {
+        for (final device in result.devices) {
           if (device.deviceSid == deviceSid) {
             target = device;
             break;
           }
         }
+        // 形状不符时列表不可信, 不能据此说「不在账号名下」
+        final ownership = result.shapeUnexpected
+            ? DeviceOwnership.unknown
+            : target == null
+            ? DeviceOwnership.notOwned
+            : (target.online
+                  ? DeviceOwnership.ownedOnline
+                  : DeviceOwnership.ownedOffline);
+        final identity = describeAccount(account);
+        // 启动预判只更新「列表怎么看它」; 扫码 / 粘贴带来的完整目标、来源与
+        // 「换账号后的再试」标记要留着 — 握手失败后的出路靠它们
+        final previous = ref.read(connectEvidenceProvider);
+        ref.read(connectEvidenceProvider.notifier).state =
+            previous?.deviceSid == deviceSid
+            ? previous!.withListEvidence(
+                ownership: ownership,
+                identity: identity,
+              )
+            : ConnectEvidence(
+                deviceSid: deviceSid,
+                deviceName: target?.displayName ?? '',
+                ownership: ownership,
+                identity: identity,
+                source: ConnectSource.launch,
+              );
         if (target != null && !target.online) {
           appLog.w('[Splash] 设备离线 (deviceSid=$deviceSid), 回设备列表页');
-          context.go(AppRoutes.devicePicker);
+          ref.read(devicePickerNoticeProvider.notifier).state =
+              desktopOfflineFailure.message;
+          ref.read(connectFailureProvider.notifier).state =
+              desktopOfflineFailure;
+          if (mounted) context.go(AppRoutes.devicePicker);
           return;
         }
       }
@@ -138,10 +172,25 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
         ref.read(workspaceListProvider).error,
       );
       if (handshake != null) {
-        appLog.w('[Splash] 握手失败, 转设备选择页: ${handshake.code}');
-        ref.read(devicePickerNoticeProvider.notifier).state = handshake.message;
+        // 错误码 + 设备列表旁证 → 定性 (账号不一致 / 桌面端离线 / 登录过期…)
+        final failure = explainConnectFailure(
+          handshake,
+          evidence: ref.read(connectEvidenceProvider),
+        );
+        appLog.w(
+          '[Splash] 握手失败 (${handshake.code} → ${failure.kind.name}), '
+          '转设备选择页',
+        );
+        ref.read(devicePickerNoticeProvider.notifier).state = failure.message;
+        ref.read(connectFailureProvider.notifier).state = failure;
         context.go(AppRoutes.devicePicker);
         return;
+      }
+      // 握手过了: 「换账号后的再试」到此为止, 之后同一台的失败另算
+      final evidence = ref.read(connectEvidenceProvider);
+      if (evidence?.afterProviderSwitch == true) {
+        ref.read(connectEvidenceProvider.notifier).state =
+            evidence!.withoutProviderSwitchFlag;
       }
       setState(() => _status = '正在建立通道...');
 

@@ -5,12 +5,15 @@ import 'package:go_router/go_router.dart';
 import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
 import '../connect_device.dart';
+import '../connect_failure.dart';
 
 /// 登录页 — 「连接 ZCode」引导 (账号链路, 桌面端 4.x)
 ///
-/// 两个入口, 都走账号凭据 (ws2 不再接受 hash 扫码):
+/// 三个入口, 都走账号凭据 (二维码里没有登录凭据, 远程服务只认账号):
+/// - 「扫码关联桌面端」→ 扫桌面端「移动端远程控制」的二维码 (未登录先授权) →
+///   直接连那一台, 不依赖设备列表;
 /// - 「账号登录」→ 选账号体系并授权 → 设备选择页 → 连接;
-/// - 「扫码连接」→ 扫桌面端「远程控制」的二维码 (未登录先授权) → 直接连那台。
+/// - 「粘贴链接」→ 桌面端面板「复制链接」得到的地址, 与扫码等价。
 class LoginScreen extends ConsumerWidget {
   const LoginScreen({super.key});
 
@@ -48,7 +51,7 @@ class LoginScreen extends ConsumerWidget {
               ),
               const SizedBox(height: AppSpacing.sm),
               Text(
-                '登录与桌面端相同的账号, 远程控制你的电脑',
+                '扫电脑上的二维码，把手机和这台电脑关联起来',
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -56,24 +59,35 @@ class LoginScreen extends ConsumerWidget {
 
               const SizedBox(height: AppSpacing.xl),
 
-              // 主 CTA — 账号登录后从设备列表里选
+              // 主入口 — 扫桌面端二维码, 直接关联那一台 (不依赖设备列表)
               FilledButton.icon(
-                onPressed: () => context.go(AppRoutes.accountLogin),
-                icon: const Icon(Icons.login_rounded),
-                label: const Text('账号登录'),
+                onPressed: () => scanAndConnect(context, ref),
+                icon: const Icon(Icons.qr_code_scanner_rounded),
+                label: const Text('扫码关联桌面端'),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
               ),
               const SizedBox(height: AppSpacing.md),
-              // 次入口 — 扫桌面端二维码, 直接连那一台
+              // 不方便扫码: 登录同一账号后从设备列表里选
+              // (不接力之前扫码留下的旧目标)
               OutlinedButton.icon(
-                onPressed: () => scanAndConnect(context, ref),
-                icon: const Icon(Icons.qr_code_scanner_rounded),
-                label: const Text('扫码连接'),
+                onPressed: () {
+                  clearPendingScanTarget(ref);
+                  context.go(AppRoutes.accountLogin);
+                },
+                icon: const Icon(Icons.login_rounded),
+                label: const Text('账号登录'),
                 style: OutlinedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              // 桌面端面板「复制链接」的地址与二维码等价
+              TextButton.icon(
+                onPressed: () => pasteAndConnect(context, ref),
+                icon: const Icon(Icons.content_paste_rounded, size: 18),
+                label: const Text('无法扫码？粘贴桌面端复制的链接'),
               ),
 
               const SizedBox(height: AppSpacing.xl),
@@ -98,24 +112,27 @@ class LoginScreen extends ConsumerWidget {
                           color: theme.colorScheme.primary,
                         ),
                         const SizedBox(width: AppSpacing.sm),
-                        Text('如何连接', style: theme.textTheme.titleSmall),
+                        Text('为什么要登录', style: theme.textTheme.titleSmall),
                       ],
                     ),
                     const SizedBox(height: AppSpacing.md),
                     _step(
                       context,
                       '1',
-                      '在桌面端登录 Z.ai 或 BigModel 账号, 打开「远程控制」',
+                      '远程服务只认账号：手机和电脑登录同一个账号才能关联，'
+                      '桌面端的「$kDesktopPanelName」面板上也是这样要求的',
                     ),
                     _step(
                       context,
                       '2',
-                      '点「账号登录」用同一个账号授权, 或点「扫码连接」直接扫桌面端的二维码',
+                      '二维码里只有设备编号，不带登录凭据，所以关联前要登录一次；'
+                      '登录后 App 会记住登录状态',
                     ),
                     _step(
                       context,
                       '3',
-                      '桌面端与这里必须是同一个账号, 否则看不到设备',
+                      '电脑端用 BigModel 登录，这里就选 BigModel 并登录同一个账号；'
+                      'Z.ai 同理',
                     ),
                   ],
                 ),

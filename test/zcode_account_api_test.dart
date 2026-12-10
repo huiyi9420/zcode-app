@@ -42,6 +42,22 @@ class _ApiStub {
   }
 }
 
+/// 设备列表接口的一条设备 (GET /api/v1/remote/device 的元素形状)
+Map<String, dynamic> device(String sid) => {
+  'device_sid': sid,
+  'device_mid': 'mid_$sid',
+  'online': true,
+  'created_at': 1770000000,
+  'meta': {'platform': 'darwin', 'version': '3.16.2', 'name': 'MacBook Pro'},
+};
+
+/// 统一包装的设备列表应答
+Map<String, dynamic> listOf(List<Map<String, dynamic>> devices) => {
+  'code': 0,
+  'msg': 'ok',
+  'data': devices,
+};
+
 void main() {
   group('buildAuthorizeUrl', () {
     test('chat.z.ai 授权端点 + 固定 client_id/redirect_uri + state', () {
@@ -225,6 +241,95 @@ void main() {
       expect(devices[1].displayName, 'd_other');
       expect(devices[1].deviceMid, isNull);
       expect(devices[1].online, isFalse);
+    });
+    test('data 不是数组 → 抛异常 (形状与 schema 不符不是「空列表」)', () async {
+      final nullData = _ApiStub((req) => const {'code': 0, 'msg': 'ok', 'data': null});
+      await expectLater(
+        nullData.api.listDevices(jwtOverride: 'j'),
+        throwsA(isA<Exception>()),
+      );
+      final objectData = _ApiStub(
+        (req) => const {'code': 0, 'msg': 'ok', 'data': {'devices': []}},
+      );
+      await expectLater(
+        objectData.api.listDevices(jwtOverride: 'j'),
+        throwsA(isA<Exception>()),
+      );
+    });
+  });
+
+  group('listDevicesDetailed (保留「服务器怎么答的」)', () {
+    test('正常: data 是数组 → 记下 HTTP / code / 台数', () async {
+      final stub = _ApiStub((req) => listOf([device('d_mac')]));
+      final result = await stub.api.listDevicesDetailed(jwtOverride: 'j');
+
+      expect(result.dataKind, 'list');
+      expect(result.shapeUnexpected, isFalse);
+      expect(result.devices.single.deviceSid, 'd_mac');
+      expect(result.httpStatus, 200);
+      expect(result.code, 0);
+      expect(result.summary, 'HTTP 200 · code=0 · 1 台');
+    });
+
+    test('账号名下确实没有设备: data 为空数组', () async {
+      final stub = _ApiStub((req) => listOf([]));
+      final result = await stub.api.listDevicesDetailed(jwtOverride: 'j');
+      expect(result.devices, isEmpty);
+      expect(result.shapeUnexpected, isFalse);
+      expect(result.summary, 'HTTP 200 · code=0 · 0 台');
+    });
+
+    test('数组里有不是对象的记录: 如实记下条数, 不算形状异常', () async {
+      final stub = _ApiStub((req) => {'code': 0, 'msg': 'ok', 'data': ['x', 42]});
+      final r = await stub.api.listDevicesDetailed(jwtOverride: 'j');
+      expect(r.devices, isEmpty);
+      expect(r.shapeUnexpected, isFalse);
+      expect(r.rawCount, 2);
+      expect(r.hasDroppedRecords, isTrue);
+      expect(r.summary, contains('服务器返回 2 条'));
+    });
+
+    test('data 为 null / 对象: 不抛异常, devices 为空并如实记下形状', () async {
+      final nullData = _ApiStub(
+        (req) => const {'code': 0, 'msg': 'ok', 'data': null},
+      );
+      final r1 = await nullData.api.listDevicesDetailed(jwtOverride: 'j');
+      expect(r1.devices, isEmpty);
+      expect(r1.dataKind, 'null');
+      expect(r1.shapeUnexpected, isTrue);
+      expect(r1.summary, contains('data=null'));
+
+      final objectData = _ApiStub(
+        (req) => const {'code': 0, 'msg': 'ok', 'data': {'devices': []}},
+      );
+      final r2 = await objectData.api.listDevicesDetailed(jwtOverride: 'j');
+      expect(r2.shapeUnexpected, isTrue);
+      expect(r2.dataKind, 'object');
+      expect(r2.summary, contains('data=object'));
+    });
+
+    test('裸数组 (无包装): code 为 null, 仍是正常形状', () async {
+      final stub = _ApiStub((req) => [device('d_bare')]);
+      final result = await stub.api.listDevicesDetailed(jwtOverride: 'j');
+      expect(result.code, isNull);
+      expect(result.dataKind, 'list');
+      expect(result.devices.single.deviceSid, 'd_bare');
+      expect(await stub.api.listDevices(jwtOverride: 'j'), hasLength(1));
+    });
+
+    test('code≠0 / HTTP 401 仍然抛 (不是「空列表」)', () async {
+      final failed = _ApiStub(
+        (req) => const {'code': 1003, 'msg': '登录已过期'},
+      );
+      await expectLater(
+        failed.api.listDevicesDetailed(jwtOverride: 'j'),
+        throwsA(isA<Exception>()),
+      );
+      final unauthorized = _ApiStub((req) => const _Res(401));
+      await expectLater(
+        unauthorized.api.listDevicesDetailed(jwtOverride: 'j'),
+        throwsA(isA<AccountAuthExpiredException>()),
+      );
     });
   });
 

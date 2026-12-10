@@ -28,11 +28,12 @@ String relayAuthMessageFor(String code) {
   switch (code) {
     case 'AUTH_FAILED':
       return '认证失败: App 与桌面端登录的账号不一致, 或这台桌面端已被移除。'
-          '请在桌面端重新打开「远程控制」, 并确认两边是同一个账号';
+          '请在桌面端重新打开「移动端远程控制」, 并确认两边是同一个账号';
     case 'DEVICE_OFFLINE':
-      return '桌面端不在线: 请在电脑上的 ZCode 桌面端打开「远程控制」';
+      return '桌面端不在线: 请在电脑上的 ZCode 桌面端打开「移动端远程控制」';
     case 'KICKED':
-      return '被其他终端挤下线: 同一台桌面端同时只允许一个手机连接';
+      return '被其他终端挤下线: 同一台桌面端同时只允许一个手机页面, '
+          '请关闭其它手机页面或网页端后重试';
     case 'WRONG_PARAM':
       return '连接参数被服务端拒绝: 请把 App 和桌面端都更新到最新版本';
     case 'INTERNAL':
@@ -51,7 +52,7 @@ RelayAuthException relayAuthExceptionFor(String code) =>
 /// 应与「被服务端拒绝」同样立即停手。
 RelayAuthException pairTimeoutException() => const RelayAuthException(
   'PAIR_TIMEOUT',
-  '已连上服务器, 但桌面端没有上线: 请在电脑上打开 ZCode 并开启「远程控制」',
+  '已连上服务器, 但桌面端没有上线: 请在电脑上打开 ZCode 并开启「移动端远程控制」',
 );
 
 /// 认证等待超时 (服务端对 auth_init 既不回 ack 也不回 error)。

@@ -232,8 +232,8 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
     }
   }
 
-  /// 添加连接 (桌面端 4.x 账号链路): 扫码直连, 或登录账号后从设备列表里选。
-  /// 旧的「粘贴连接地址添加」已退役 (4.x 改账号认证)。
+  /// 添加连接 (桌面端 4.x 账号链路): 扫码直连、粘贴桌面端复制的链接,
+  /// 或登录账号后从设备列表里选。三条路都要登录同一个账号。
   Future<void> _addConnection() async {
     if (!mounted) return;
     final account = await ref.read(authRepositoryProvider).restoreAccount();
@@ -248,10 +248,19 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
             ListTile(
               leading: const Icon(Icons.qr_code_scanner_rounded),
               title: const Text('扫码连接'),
-              subtitle: const Text('扫桌面端「远程控制」里的二维码'),
+              subtitle: const Text('扫桌面端「移动端远程控制」里的二维码'),
               onTap: () {
                 Navigator.pop(ctx);
                 scanAndConnect(context, ref);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.content_paste_rounded),
+              title: const Text('粘贴链接'),
+              subtitle: const Text('桌面端面板里「复制链接」得到的地址'),
+              onTap: () {
+                Navigator.pop(ctx);
+                pasteAndConnect(context, ref);
               },
             ),
             ListTile(
@@ -260,6 +269,7 @@ class _ConnectionsScreenState extends ConsumerState<ConnectionsScreen> {
               subtitle: Text(signedIn ? '当前账号名下已配对的桌面端' : '需要先登录账号'),
               onTap: () {
                 Navigator.pop(ctx);
+                if (!signedIn) clearPendingScanTarget(ref);
                 context.go(
                   signedIn ? AppRoutes.devicePicker : AppRoutes.accountLogin,
                 );

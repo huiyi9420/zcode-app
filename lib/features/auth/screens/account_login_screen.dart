@@ -14,6 +14,7 @@ import '../../../../shared/theme/app_design_tokens.dart';
 import '../../../../shared/theme/app_router.dart';
 import '../../../providers/app_providers.dart';
 import '../connect_device.dart';
+import '../connect_failure.dart';
 
 /// OAuth 回调 URL 解析结果 (design §1.1)
 ///
@@ -280,19 +281,10 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
       await ref.read(authRepositoryProvider).saveAccount(account);
       appLog.i('[AccountLogin] OAuth 换票成功');
       if (!mounted) return;
-      // 扫码后登录: 接力连接扫到的那台桌面端 (替换路由: 回退不再回到授权页)
-      final pendingScan = ref.read(pendingScanTargetProvider);
-      if (pendingScan != null) {
-        ref.read(pendingScanTargetProvider.notifier).state = null;
-        await connectScannedTarget(context, ref, pendingScan, account);
-        // 连接成功/切换账号时上面已经跳走; 走到这里说明提示框被取消或桌面端
-        // 离线 — 账号已登录, 落到设备选择页, 不能停在「正在完成登录」的转圈上
-        if (!mounted) return;
-        context.go(AppRoutes.devicePicker);
-        return;
-      }
-      // 替换路由: 回退不再回到授权页
-      context.go(AppRoutes.devicePicker);
+      // 登录成功: 上次带来的「为什么没连上」到此为止
+      ref.read(loginHintProvider.notifier).state = null;
+      // 扫码 / 粘贴链接后登录: 接力连接那一台; 否则去设备选择页
+      await continueAfterLogin(context, ref, account);
     } catch (e) {
       appLog.w('[AccountLogin] OAuth 换票失败: $e');
       if (mounted) _fail('登录失败: $e');
@@ -328,7 +320,13 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
         leading: IconButton(
           icon: const Icon(Icons.close),
           tooltip: '取消',
-          onPressed: () => context.go(AppRoutes.login),
+          // 关闭 = 放弃这次登录: 上次带来的原因与建议不再适用,
+          // 扫码后等着接力连接的桌面端也一并放弃 (免得劫持之后的登录)
+          onPressed: () {
+            ref.read(loginHintProvider.notifier).state = null;
+            clearPendingScanTarget(ref);
+            context.go(AppRoutes.login);
+          },
         ),
       ),
       // WebView 必须挂在树上才会真正加载 (平台视图随 WebViewWidget 懒创建),
@@ -350,7 +348,7 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
                   icon: _spinner(theme),
                   title: '正在打开授权页...',
                   subtitle:
-                      '将跳转到 ${_provider == OAuthProvider.bigmodel ? 'BigModel (bigmodel.cn)' : 'z.ai (chat.z.ai)'} 账号登录',
+                      '将跳转到 ${_provider == OAuthProvider.bigmodel ? 'BigModel (bigmodel.cn)' : 'Z.ai (chat.z.ai)'} 账号登录',
                 ),
                 _LoginPhase.exchanging => _overlay(
                   icon: _spinner(theme),
@@ -379,8 +377,31 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
     );
   }
 
-  /// 供应商选择 (dashboard 卡片风格: 圆角 + 细描边)
+  /// 各账号体系的卡片文案。
+  ///
+  /// 叫法与桌面端登录页一致 (4.2 语言包: login.oauth.button / regionTag),
+  /// 用户对着电脑上点过的那一个选就行。
+  static const _providerCards = <OAuthProvider, _ProviderCardSpec>{
+    OAuthProvider.bigmodel: _ProviderCardSpec(
+      icon: Icons.science_rounded,
+      title: 'BigModel',
+      region: '中国',
+      desktopButton: '连接 BigModel 继续使用',
+    ),
+    OAuthProvider.zai: _ProviderCardSpec(
+      icon: Icons.public_rounded,
+      title: 'Z.ai',
+      region: '全球',
+      desktopButton: '连接 Z.ai 继续使用',
+    ),
+  };
+
+  /// 供应商选择 (dashboard 卡片风格: 圆角 + 细描边)。
+  ///
+  /// 顺序: 有建议的账号体系排最前, 否则与桌面端登录页同序 (BigModel 在前)。
   Widget _providerPicker(ThemeData theme) {
+    final hint = ref.watch(loginHintProvider);
+    final order = providerOrder(hint);
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(AppSpacing.xl),
@@ -403,39 +424,72 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
                 color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
+            if (hint != null) ...[
+              const SizedBox(height: AppSpacing.md),
+              _hintBanner(theme, hint.reason),
+            ],
             const SizedBox(height: AppSpacing.xl),
-            _providerCard(
-              theme: theme,
-              provider: OAuthProvider.zai,
-              icon: Icons.public_rounded,
-              title: 'Z.ai',
-              subtitle: 'chat.z.ai 账号 · 国际站',
-            ),
-            const SizedBox(height: AppSpacing.md),
-            _providerCard(
-              theme: theme,
-              provider: OAuthProvider.bigmodel,
-              icon: Icons.science_rounded,
-              title: 'BigModel',
-              subtitle: 'bigmodel.cn 账号 · 智谱开放平台',
-            ),
+            for (final (i, provider) in order.indexed) ...[
+              if (i > 0) const SizedBox(height: AppSpacing.md),
+              _providerCard(
+                theme,
+                provider: provider,
+                spec: _providerCards[provider]!,
+                tag: hint != null && hint.suggested == provider
+                    ? (hint.suggested == hint.previous ? '上次使用' : '建议')
+                    : hint?.previous == provider
+                    ? '上次使用'
+                    : null,
+              ),
+            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _providerCard({
-    required ThemeData theme,
+  /// 上一步带过来的原因 (「当前账号名下没有那台桌面端」之类)
+  Widget _hintBanner(ThemeData theme, String reason) {
+    return Container(
+      padding: const EdgeInsets.all(AppSpacing.md),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.info_outline_rounded,
+            size: 18,
+            color: theme.colorScheme.primary,
+          ),
+          const SizedBox(width: AppSpacing.sm),
+          Expanded(
+            child: Text(
+              keepIdUnbroken(reason),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _providerCard(
+    ThemeData theme, {
     required OAuthProvider provider,
-    required IconData icon,
-    required String title,
-    required String subtitle,
+    required _ProviderCardSpec spec,
+    String? tag,
   }) {
+    final emphasized = tag == '建议';
     return Card(
       margin: EdgeInsets.zero,
       child: InkWell(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppRadius.md),
         onTap: () => _choose(provider),
         child: Padding(
           padding: const EdgeInsets.all(AppSpacing.lg),
@@ -446,10 +500,10 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
                 height: 44,
                 decoration: BoxDecoration(
                   color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(AppRadius.md),
                 ),
                 child: Icon(
-                  icon,
+                  spec.icon,
                   color: theme.colorScheme.primary,
                   size: 22,
                 ),
@@ -459,15 +513,25 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      title,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
+                    Row(
+                      children: [
+                        Text(
+                          spec.title,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.sm),
+                        _chip(theme, spec.region),
+                        if (tag != null) ...[
+                          const SizedBox(width: AppSpacing.sm),
+                          _chip(theme, tag, emphasized: emphasized),
+                        ],
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      subtitle,
+                      '电脑端点「${spec.desktopButton}」登录的选这个',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
@@ -481,6 +545,31 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(ThemeData theme, String text, {bool emphasized = false}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.sm,
+        vertical: 2,
+      ),
+      decoration: BoxDecoration(
+        color: emphasized
+            ? theme.colorScheme.primary.withValues(alpha: 0.15)
+            : theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(AppRadius.xs),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: AppTextSizes.caption,
+          fontWeight: FontWeight.w600,
+          color: emphasized
+              ? theme.colorScheme.primary
+              : theme.colorScheme.onSurfaceVariant,
         ),
       ),
     );
@@ -529,4 +618,23 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
       ),
     );
   }
+}
+
+/// 账号体系卡片的文案 (见 [AccountLoginScreen._providerCards])
+class _ProviderCardSpec {
+  final IconData icon;
+  final String title;
+
+  /// 地区标签, 与桌面端登录页一致 (中国 / 全球)
+  final String region;
+
+  /// 桌面端登录页上对应的按钮文案
+  final String desktopButton;
+
+  const _ProviderCardSpec({
+    required this.icon,
+    required this.title,
+    required this.region,
+    required this.desktopButton,
+  });
 }
