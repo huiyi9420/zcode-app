@@ -23,6 +23,31 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check for an unfinished iOS release
+        if: vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLIC_RELEASE: ${{ vars.IOS_PUBLIC_RELEASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^version:/ {print $2; exit}' pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="ios-v$version"
+          tagged=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -1 | awk '{print $1}')
+          # Only guard versions promoted by the auto-follow merge. A prior
+          # manually issued tag, or a local version not yet issued, is not a
+          # pending transaction from this workflow.
+          [[ "$tagged" == "$(git rev-parse HEAD)" ]] || exit 0
+          [[ "$(git log -1 --format=%s)" == "同步 Android "*"共享基线（iOS $version）" ]] || exit 0
+          if ! gh release view "$tag" --json isDraft,assets | jq -e --arg v "$version" --arg p "$PUBLIC_RELEASE" '
+            ((.isDraft | not) or $p != "true") and
+            (([.assets[].name] | sort) | contains(["SHA256SUMS.txt", ("zcode-"+$v+".ipa"), ("zcode-"+$v+".tipa")]))
+          ' >/dev/null; then
+            echo "::error::$tag was pushed but its Release is not complete. Re-run failed jobs on the original promotion run from Actions > Follow upstream Android for iOS; use only its verified artifact. If it expired, stop for manual recovery."
+            exit 3
+          fi
       - id: prepare
         name: Prepare a clean merge of the latest stable upstream tag
         shell: bash
@@ -123,13 +148,40 @@ jobs:
           [[ "$version" == "$(git show "$candidate_head:pubspec.yaml" | awk '/^version:/ {print $2; exit}')" ]]
           git diff --quiet "$candidate_base" "$candidate_head" -- .github/workflows tool/build_tipa.sh tool/prepare_ios_follow.sh || exit 3
           current=$(git ls-remote origin refs/heads/ios | awk '{print $1}')
-          [[ "$current" == "$candidate_base" ]]
-          [[ -z "$(git ls-remote origin "refs/tags/$tag")" ]]
-          git -c core.hooksPath=/dev/null push --atomic origin "$candidate_head:refs/heads/ios" "$candidate_head:refs/tags/$tag"
-          # Upload with a draft first; there is no partially visible public release.
-          gh release create "$tag" "$a/zcode-$version.ipa" "$a/zcode-$version.tipa" "$a/SHA256SUMS.txt" \
-            --verify-tag --draft --title "ZCode iOS $version" \
-            --notes '未签名 iOS 包。TIPA 供 TrollStore；IPA 需自行重签或在兼容环境安装。'
-          if [[ "$PUBLIC_RELEASE" == true ]]; then
-            gh release edit "$tag" --draft=false
+          tagged=$(git ls-remote origin "refs/tags/$tag" | awk '{print $1}')
+          if [[ "$current" == "$candidate_base" && -z "$tagged" ]]; then
+            git -c core.hooksPath=/dev/null push --atomic origin "$candidate_head:refs/heads/ios" "$candidate_head:refs/tags/$tag"
+          elif [[ "$current" != "$candidate_head" || "$tagged" != "$candidate_head" ]]; then
+            echo "::error::iOS branch or tag differs from the tested candidate; not publishing."
+            exit 3
           fi
+          # On failure, re-run this job on the original run while its artifact
+          # is retained. Do not move a tag or promote a different candidate.
+          trap 'echo "::error::Release did not finish. Re-run failed jobs on this workflow run to reuse the tested artifact." >&2' ERR
+          if ! gh release view "$tag" --json isDraft,assets > "$RUNNER_TEMP/ios-release.json"; then
+            gh release create "$tag" --verify-tag --draft --title "ZCode iOS $version" \
+              --notes '未签名 iOS 包。TIPA 供 TrollStore；IPA 需自行重签或在兼容环境安装。'
+            gh release view "$tag" --json isDraft,assets > "$RUNNER_TEMP/ios-release.json"
+          fi
+          draft=$(jq -er '.isDraft | tostring' "$RUNNER_TEMP/ios-release.json")
+          for name in "zcode-$version.ipa" "zcode-$version.tipa" SHA256SUMS.txt; do
+            if jq -e --arg n "$name" 'any(.assets[]; .name == $n)' "$RUNNER_TEMP/ios-release.json" >/dev/null; then
+              echo "Checking existing asset: $name"
+            elif [[ "$draft" == true ]]; then
+              gh release upload "$tag" "$a/$name"
+            else
+              echo "::error::Published release is missing $name; not modifying it."
+              exit 3
+            fi
+          done
+          # Compare what GitHub actually serves, not just metadata or asset names.
+          downloaded=$(mktemp -d)
+          for name in "zcode-$version.ipa" "zcode-$version.tipa" SHA256SUMS.txt; do
+            gh release download "$tag" --pattern "$name" --dir "$downloaded"
+            cmp "$a/$name" "$downloaded/$name"
+          done
+          if [[ "$PUBLIC_RELEASE" == true && "$draft" == true ]]; then
+            gh release edit "$tag" --draft=false
+            [[ "$(gh release view "$tag" --json isDraft --jq '.isDraft')" == false ]]
+          fi
+          trap - ERR
