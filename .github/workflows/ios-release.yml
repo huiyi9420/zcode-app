@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'sync/ios-*'
+      - 'release/ios-1.2.4-beta.1'
     tags:
       - 'ios-v*'
 
@@ -102,3 +103,59 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*.ipa dist/*.tipa dist/SHA256SUMS.txt \
             --verify-tag --draft --title "ZCode iOS ${GITHUB_REF_NAME#ios-v}" \
             --notes "未签名 iOS 包：TIPA 供 TrollStore；IPA 需自行重签或在兼容环境安装。"
+
+  beta:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/ios-1.2.4-beta.1' && github.repository == 'huiyi9420/zcode-app'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-packages
+          path: dist
+      - name: Verify and publish the iOS beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=ios-v1.2.4-beta.1
+          ipa=zcode-1.2.4.ipa
+          tipa=zcode-1.2.4.tipa
+          (cd dist && sha256sum -c SHA256SUMS.txt && cmp "$ipa" "$tipa")
+          if ! gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > "$RUNNER_TEMP/release.json"; then
+            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          iOS 1.2.4 Beta 1（社区版，非稳定版）。共用功能同步至 Android v1.4.5，iOS 独立编号。
+
+          - 同步项目文件浏览、改动与差异查看、用量统计及会话重连改进。
+          - 保留 iOS 的扫码及粘贴配对、iPad 布局和实时活动。
+
+          从下方 Assets 下载：`.tipa` 供兼容的 TrollStore 环境；`.ipa` 为未签名包，需自行重签或使用兼容环境。两者内容相同，任选其一，不是 App Store 或 TestFlight 安装包。
+
+          已通过 macOS 构建与包校验，尚待 iPhone / iPad 真机验证。建议保留旧版安装包，先验证登录是否保留、Wi-Fi 与蜂窝切换后会话能否继续收消息，以及实时活动。
+          NOTES
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+              --title 'ZCode iOS 1.2.4 Beta 1' --notes-file "$RUNNER_TEMP/notes.md"
+            gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > "$RUNNER_TEMP/release.json"
+          fi
+          jq -e --arg sha "$GITHUB_SHA" '.isPrerelease and (.targetCommitish == $sha)' "$RUNNER_TEMP/release.json" >/dev/null
+          for asset in "$ipa" "$tipa" SHA256SUMS.txt; do
+            if ! jq -e --arg name "$asset" '.assets | any(.name == $name)' "$RUNNER_TEMP/release.json" >/dev/null; then
+              jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null
+              gh release upload "$tag" "dist/$asset"
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/verified-release"
+          for asset in "$ipa" "$tipa" SHA256SUMS.txt; do
+            gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP/verified-release"
+            cmp "dist/$asset" "$RUNNER_TEMP/verified-release/$asset"
+          done
+          if jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          fi
+          gh release view "$tag" --json isDraft,isPrerelease,url,assets | jq -e '.isDraft == false and .isPrerelease and (.assets | length == 3)'
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
