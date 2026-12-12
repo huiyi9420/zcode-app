@@ -7,11 +7,11 @@ import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../core/network/zcode_account_api.dart';
-import '../../../../data/models/zcode_account.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/theme/app_router.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../core/network/zcode_account_api.dart';
+import '../../../data/models/zcode_account.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/theme/app_router.dart';
 import '../../../providers/app_providers.dart';
 import '../connect_device.dart';
 import '../connect_failure.dart';

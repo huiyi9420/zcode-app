@@ -4,11 +4,11 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../providers/app_providers.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/widgets/app_section_header.dart';
-import '../../../../shared/widgets/app_tile_group.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../providers/app_providers.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/app_section_header.dart';
+import '../../../shared/widgets/app_tile_group.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../widgets/caps_widgets.dart';
@@ -273,7 +273,7 @@ class _SubagentEditorPageState extends ConsumerState<SubagentEditorPage> {
     if (name.length < 3 ||
         name.length > 50 ||
         !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(name)) {
-      _err('名称无效', '名称需 3-50 个字符, 仅字母/数字/连字符');
+      _err('名称无效', '名称需 3-50 个字符，仅字母/数字/连字符');
       return;
     }
     if (_desc.text.trim().isEmpty) {
@@ -371,7 +371,7 @@ class _SubagentEditorPageState extends ConsumerState<SubagentEditorPage> {
             CapsField(
               controller: _name,
               label: '名称',
-              hint: 'my-agent (3-50 字符, 字母/数字/连字符)',
+              hint: 'my-agent (3-50 字符，字母/数字/连字符)',
             ),
             const SizedBox(height: AppSpacing.md),
             CapsField(

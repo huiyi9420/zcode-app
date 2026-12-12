@@ -35,7 +35,8 @@ class _MockRelay {
     relay._server.listen((req) async {
       relay.upgrades.add(req.uri);
       relay.upgradeHeaders['origin'] = req.headers.value('origin') ?? '';
-      relay.upgradeHeaders['user-agent'] = req.headers.value('user-agent') ?? '';
+      relay.upgradeHeaders['user-agent'] =
+          req.headers.value('user-agent') ?? '';
       final ws = await WebSocketTransformer.upgrade(req);
       relay.sockets.add(ws);
       ws.listen(
@@ -105,7 +106,10 @@ Future<void> _waitForSockets(_MockRelay relay, int count) async {
 }
 
 /// 等服务端收到指定类型的一帧 (发送是异步到达的, 断言前要等)
-Future<Map<String, dynamic>> _waitForFrame(_MockRelay relay, String type) async {
+Future<Map<String, dynamic>> _waitForFrame(
+  _MockRelay relay,
+  String type,
+) async {
   final deadline = DateTime.now().add(const Duration(seconds: 3));
   while (DateTime.now().isBefore(deadline)) {
     for (final frame in relay.frames) {
@@ -165,7 +169,11 @@ void main() {
       await expectLater(
         client.connect(),
         throwsA(
-          isA<RelayAuthException>().having((e) => e.code, 'code', 'PAIR_TIMEOUT'),
+          isA<RelayAuthException>().having(
+            (e) => e.code,
+            'code',
+            'PAIR_TIMEOUT',
+          ),
         ),
       );
       expect(client.state, RelayConnectionState.error);
@@ -209,7 +217,10 @@ void main() {
 
       // 服务端一言不发属于「没响应」而非「明确拒绝」: 这里抛的是超时, 归一化后
       // 才是 TIMEOUT (见 asHandshakeFailure, 启动页据此给出「服务器没有响应」)
-      final error = await client.connect().then<Object?>((_) => null, onError: (Object e) => e);
+      final error = await client.connect().then<Object?>(
+        (_) => null,
+        onError: (Object e) => e,
+      );
       expect(error, isA<TimeoutException>());
       final normalized = asHandshakeFailure(error);
       expect(normalized?.code, 'TIMEOUT');
@@ -238,11 +249,18 @@ void main() {
       await expectLater(
         client.connect(),
         throwsA(
-          isA<RelayAuthException>().having((e) => e.code, 'code', 'AUTH_FAILED'),
+          isA<RelayAuthException>().having(
+            (e) => e.code,
+            'code',
+            'AUTH_FAILED',
+          ),
         ),
       );
-      expect(stopwatch.elapsed, lessThan(const Duration(seconds: 3)),
-          reason: '收到拒绝就该立刻结束, 而不是等到握手超时');
+      expect(
+        stopwatch.elapsed,
+        lessThan(const Duration(seconds: 3)),
+        reason: '收到拒绝就该立刻结束, 而不是等到握手超时',
+      );
       expect(client.state, RelayConnectionState.error);
       await _waitForSockets(relay, 0);
       expect(relay.sockets, isEmpty);
@@ -334,6 +352,33 @@ void main() {
     });
   });
 
+  test('切网多次回调只发一次探活并等待回执', () async {
+    WebSocket? probeSocket;
+    final relay = await _MockRelay.start((ws, frame) {
+      if (frame['type'] == 'auth_init') _send(ws, _ack('matched'));
+      if (frame['type'] == 'pair_status_query') probeSocket = ws;
+    });
+    final client = _newClient(relay);
+    addTearDown(() async {
+      await client.disconnect();
+      await relay.close();
+    });
+    await client.connect();
+    var finished = false;
+    final probe = client.onNetworkRestored().then((_) => finished = true);
+    await _waitForFrame(relay, 'pair_status_query');
+    expect(finished, isFalse);
+    await client.onNetworkRestored();
+    expect(
+      relay.frames.where((f) => f['type'] == 'pair_status_query'),
+      hasLength(1),
+    );
+    _send(probeSocket!, {'type': 'pair_status_ack', 'pair_status': 'matched'});
+    await probe;
+    expect(relay.upgrades, hasLength(1));
+    expect(client.state, RelayConnectionState.ready);
+  });
+
   group('握手之后', () {
     test('bootstrap 走 data 帧, 按 requestId 配对, 结果能解析成工作区', () async {
       final relay = await _MockRelay.start((ws, frame) {
@@ -372,9 +417,10 @@ void main() {
       await client.connect();
 
       final resp = await client.bootstrap();
-      final workspaces = Workspace.parseList(resp);
-
-      expect(workspaces, hasLength(1), reason: '过滤后为空时保留原列表兜底');
+      expect(Workspace.parseList(resp), isEmpty, reason: '项目列表不掺入草稿');
+      final workspaces = Workspace.parseActiveList(resp);
+      expect(workspaces, hasLength(1));
+      expect(Workspace.bridgeHostOf(workspaces), workspaces.single);
       expect(workspaces.single.workspacePath, '~/.zcode/workspace/draft-abc');
       expect(workspaces.single.isConversation, isTrue);
       final dataFrame = relay.frames[1];

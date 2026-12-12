@@ -8,9 +8,9 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/widgets/app_empty_state.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/app_empty_state.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../screens/cap_pages.dart';
@@ -47,7 +47,7 @@ class PluginsTabState extends ConsumerState<PluginsTab>
       onRetry: () => ref.read(pluginsProvider.notifier).load(),
       emptyIcon: Icons.extension_outlined,
       emptyTitle: '暂无插件',
-      emptySubtitle: '点击右上角商店图标, 从插件市场安装',
+      emptySubtitle: '点击右上角商店图标，从插件市场安装',
       builder: (data) {
         return Column(
           children: [

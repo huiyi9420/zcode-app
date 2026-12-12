@@ -4,10 +4,10 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/widgets/app_section_header.dart';
-import '../../../../shared/widgets/app_tile_group.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/app_section_header.dart';
+import '../../../shared/widgets/app_tile_group.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../widgets/caps_widgets.dart';
@@ -299,7 +299,7 @@ class _CommandEditorState extends ConsumerState<_CommandEditor> {
           CapsField(
             controller: _prompt,
             label: '命令内容 (Prompt 模板)',
-            hint: r'发送给 AI 的提示词, 可用 $1 $2 引用参数',
+            hint: r'发送给 AI 的提示词，可用 $1 $2 引用参数',
             maxLines: 8,
             mono: true,
           ),

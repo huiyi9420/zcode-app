@@ -139,13 +139,10 @@ Future<(ProviderContainer, _FakeRelay)> _load(_FakeRelay relay) async {
 void main() {
   test('bootstrap 只有草稿工作区时: readTree 补齐项目与全局任务库', () async {
     final (container, relay) = await _load(_FakeRelay(tree: _tree()));
-    await _until(
-      () => container.read(allTasksProvider).isNotEmpty,
-      '任务库没有拉到',
-    );
+    await _until(() => container.read(allTasksProvider).isNotEmpty, '任务库没有拉到');
 
     final workspaces = container.read(workspaceListProvider).requireValue;
-    expect(workspaces.map((w) => w.workspacePath).toList(), [_demoPath, _draftPath]);
+    expect(workspaces.map((w) => w.workspacePath).toList(), [_demoPath]);
 
     final demo = workspaces.first;
     expect(demo.name, 'demo');
@@ -153,9 +150,10 @@ void main() {
     expect(demo.hostId, 'local');
     expect(demo.position, 1);
 
-    // bootstrap 的活跃工作区 (readTree 没有的) 追加在后, 信息保留
-    final draft = workspaces.last;
-    expect(draft.isConversation, isTrue);
+    // 草稿不混入项目，但启动阶段仍借它开桥。
+    final draft = container.read(workspaceListProvider.notifier).bridgeHost;
+    expect(draft?.workspacePath, _draftPath);
+    expect(draft?.isConversation, isTrue);
 
     final tasks = container.read(allTasksProvider);
     expect(tasks, hasLength(1));
@@ -173,8 +171,11 @@ void main() {
 
     await _until(() => relay.readTreeCalls == 2, '就绪后没有重新拉取');
     expect(
-      container.read(workspaceListProvider).requireValue.map((w) => w.workspacePath),
-      [_demoPath, _draftPath],
+      container
+          .read(workspaceListProvider)
+          .requireValue
+          .map((w) => w.workspacePath),
+      [_demoPath],
     );
   });
 
@@ -187,7 +188,11 @@ void main() {
 
     final value = container.read(workspaceListProvider);
     expect(value.hasError, isFalse);
-    expect(value.requireValue.single.workspacePath, _draftPath);
+    expect(value.requireValue, isEmpty);
+    expect(
+      container.read(workspaceListProvider.notifier).bridgeHost?.workspacePath,
+      _draftPath,
+    );
     expect(container.read(allTasksProvider), isEmpty);
   });
 

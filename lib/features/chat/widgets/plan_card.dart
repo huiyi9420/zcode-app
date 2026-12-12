@@ -1,11 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../core/relay/relay_events.dart';
 import '../../../providers/chat_provider.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 import '../../../shared/widgets/ai_markdown.dart';
-import '../screens/file_preview_screen.dart';
+import '../screens/file_changes_screen.dart';
 import 'chat_helpers.dart';
 
 class PlanCard extends StatefulWidget {
@@ -266,8 +265,9 @@ class PlanCardState extends State<PlanCard>
   }
 }
 
-/// 变更文件摘要 (折叠式 — 展示 N 个文件已更改 +N -M)
-class ChangedFilesSummary extends StatefulWidget {
+/// 变更文件摘要卡: 只展示「N 个文件已更改 +N -M」一行,
+/// 点击进文件变更子页面整页看清单+diff (不在消息里展开)。
+class ChangedFilesSummary extends StatelessWidget {
   final List<ToolActivity> activities;
   final ThemeData theme;
   final Color inkColor;
@@ -279,31 +279,32 @@ class ChangedFilesSummary extends StatefulWidget {
   /// ★ 工作区路径 (文件条目点击 → 预览页拼相对路径)
   final String workspacePath;
 
+  /// 本轮 turnHeader 定位 (conversationFileChangesV4 的 target)
+  final ({int rowId, String entityId})? target;
+
+  /// 文件变更详情加载器 (子页面拉清单+diff; null 回退工具活动刮取)
+  final Future<Map<String, dynamic>> Function(int rowId, String entityId)?
+  loader;
+
   const ChangedFilesSummary({
+    super.key,
     required this.activities,
     required this.theme,
     required this.inkColor,
     this.fileChanges,
     required this.workspacePath,
+    this.target,
+    this.loader,
   });
 
   @override
-  State<ChangedFilesSummary> createState() => ChangedFilesSummaryState();
-}
-
-class ChangedFilesSummaryState extends State<ChangedFilesSummary>
-    with SingleTickerProviderStateMixin {
-  bool _expanded = false;
-
-  @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
     final isDark = theme.brightness == Brightness.dark;
-    final fileActivities = widget.activities
+    final fileActivities = activities
         .where((a) => isFileActivity(a) && !isTodoTool(a))
         .toList();
 
-    // 提取唯一文件路径
+    // 提取唯一文件路径 (刮取兜底: 权威清单拉不到时子页面用)
     final fileMap = <String, ToolActivity>{};
     for (final a in fileActivities) {
       final path = extractFilePath(a);
@@ -314,7 +315,7 @@ class ChangedFilesSummaryState extends State<ChangedFilesSummary>
     final files = fileMap.keys.toList();
 
     // 增删行数: 优先 turnHeader.fileChanges 权威数据, 否则从 result 刮 +N -M
-    final fc = widget.fileChanges;
+    final fc = fileChanges;
     var totalAdded = 0;
     var totalRemoved = 0;
     if (fc != null) {
@@ -333,173 +334,73 @@ class ChangedFilesSummaryState extends State<ChangedFilesSummary>
         ? theme.colorScheme.surfaceContainerHighest
         : theme.colorScheme.surfaceContainerHigh;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: cardBg,
-        borderRadius: BorderRadius.circular(AppRadius.md),
-      ),
+    return Material(
+      color: cardBg,
+      borderRadius: BorderRadius.circular(AppRadius.md),
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 头部: "N 个文件已更改  +N -M"
-          InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpacing.sm + 2,
-                vertical: AppSpacing.sm,
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.difference_outlined,
-                    size: 16,
-                    color: AppColors.accent,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '$fileCount 个文件已更改',
-                    style: TextStyle(
-                      fontSize: AppTextSizes.label,
-                      fontWeight: FontWeight.w500,
-                      color: widget.inkColor,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  if (totalAdded > 0)
-                    Text(
-                      '+$totalAdded',
-                      style: const TextStyle(
-                        fontSize: AppTextSizes.caption,
-                        color: AppColors.success,
-                      ),
-                    ),
-                  if (totalRemoved > 0) ...[
-                    const SizedBox(width: 4),
-                    Text(
-                      '-$totalRemoved',
-                      style: const TextStyle(
-                        fontSize: AppTextSizes.caption,
-                        color: AppColors.danger,
-                      ),
-                    ),
-                  ],
-                  const Spacer(),
-                  AnimatedRotation(
-                    turns: _expanded ? 0.25 : 0,
-                    duration: const Duration(milliseconds: 200),
-                    child: Icon(
-                      Icons.chevron_right,
-                      size: 16,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
+      child: InkWell(
+        onTap: () => Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => FileChangesScreen(
+              scrapedFiles: files,
+              fileChanges: fc,
+              workspacePath: workspacePath,
+              target: target,
+              loader: loader,
             ),
           ),
-          // 展开详情: 文件列表
-          AnimatedSize(
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeInOut,
-            child: (_expanded && files.isNotEmpty)
-                ? Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      AppSpacing.sm + 2,
-                      0,
-                      AppSpacing.sm + 2,
-                      AppSpacing.sm,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Divider(
-                          height: 1,
-                          color: widget.inkColor.withValues(alpha: 0.08),
-                        ),
-                        const SizedBox(height: AppSpacing.sm),
-                        for (final path in files)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: InkWell(
-                              onTap: () => _openFile(context, path),
-                              borderRadius: BorderRadius.circular(AppRadius.xs),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    _fileIcon(path),
-                                    size: 14,
-                                    color:
-                                        theme.colorScheme.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Flexible(
-                                    child: Text(
-                                      path.split('/').last,
-                                      style: TextStyle(
-                                        fontSize: AppTextSizes.label,
-                                        fontFamily: kMonoFont,
-                                        color: widget.inkColor,
-                                      ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Flexible(
-                                    child: Text(
-                                      path,
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        color:
-                                            theme.colorScheme.onSurfaceVariant,
-                                      ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  )
-                : const SizedBox.shrink(),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.sm + 2,
+            vertical: AppSpacing.sm,
           ),
-        ],
+          child: Row(
+            children: [
+              const Icon(
+                Icons.difference_outlined,
+                size: 16,
+                color: AppColors.accent,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '$fileCount 个文件已更改',
+                style: TextStyle(
+                  fontSize: AppTextSizes.label,
+                  fontWeight: FontWeight.w500,
+                  color: inkColor,
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (totalAdded > 0)
+                Text(
+                  '+$totalAdded',
+                  style: const TextStyle(
+                    fontSize: AppTextSizes.caption,
+                    color: AppColors.success,
+                  ),
+                ),
+              if (totalRemoved > 0) ...[
+                const SizedBox(width: 4),
+                Text(
+                  '-$totalRemoved',
+                  style: const TextStyle(
+                    fontSize: AppTextSizes.caption,
+                    color: AppColors.danger,
+                  ),
+                ),
+              ],
+              const Spacer(),
+              Icon(
+                Icons.chevron_right,
+                size: 16,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
       ),
     );
-  }
-
-  /// 文件条目点击 → App 内文件预览页 (相对路径按 workspace 拼接)
-  void _openFile(BuildContext context, String path) {
-    final target = parseFileLinkTarget(path, workspace: widget.workspacePath);
-    if (target.path.isEmpty) return;
-    context.push(
-      filePreviewRouteUrl(
-        target.path,
-        workspace: widget.workspacePath,
-        line: target.line,
-      ),
-    );
-  }
-
-  IconData _fileIcon(String path) {
-    final ext = path.split('.').last.toLowerCase();
-    return switch (ext) {
-      'dart' => Icons.flutter_dash,
-      'py' => Icons.code,
-      'js' || 'ts' || 'jsx' || 'tsx' => Icons.javascript,
-      'json' || 'yaml' || 'yml' || 'toml' || 'xml' => Icons.settings,
-      'md' => Icons.description,
-      'png' ||
-      'jpg' ||
-      'jpeg' ||
-      'gif' ||
-      'svg' ||
-      'webp' => Icons.image_outlined,
-      _ => Icons.insert_drive_file_outlined,
-    };
   }
 }
 

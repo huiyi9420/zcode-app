@@ -18,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 FLUTTER=${FLUTTER:-/Users/zhaolulu/development/flutter/bin/flutter}
-export PUB_HOSTED_URL=https://pub.flutter-io.cn
-export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+export PUB_HOSTED_URL=${PUB_HOSTED_URL:-https://pub.flutter-io.cn}
+export FLUTTER_STORAGE_BASE_URL=${FLUTTER_STORAGE_BASE_URL:-https://storage.flutter-io.cn}
 
 # ── 1. 读版本 (三段语义化, 无 +build) ─────────────────────
 VER=$(grep -E '^version:' pubspec.yaml | head -1 | sed -E 's/^version:[[:space:]]*//; s/[[:space:]]*$//')

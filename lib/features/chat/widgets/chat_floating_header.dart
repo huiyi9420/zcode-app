@@ -39,6 +39,9 @@ class ChatFloatingHeader extends StatelessWidget
   /// Git 工具全屏页 (null = 不显示入口)
   final VoidCallback? onOpenGit;
 
+  /// 更多菜单 → 项目文件树 (null = 菜单项隐藏; chat_screen 恒传, 预留门控缝)。
+  final VoidCallback? onOpenFileTree;
+
   /// 更多菜单 → 设置页
   final VoidCallback onOpenSettings;
 
@@ -58,12 +61,15 @@ class ChatFloatingHeader extends StatelessWidget
     required this.onNewChat,
     this.onOpenPip,
     this.onOpenGit,
+    this.onOpenFileTree,
     required this.onOpenSettings,
     this.onOpenUsage,
     this.islandGauge,
   });
 
-  /// 主体高度 (不含状态栏); body 顶部占位 = padding.top + 该值
+  /// 主体高度 (不含状态栏)。胶囊栏底边 = 状态栏 + barHeight;
+  /// body 内部的 MediaQuery.padding.top 已含该值, Scaffold 之上的
+  /// context 则只有状态栏, 两处混用会整体错位 (真机截图实证)。
   static const double barHeight = 64;
 
   /// iOS 瘦身按钮行高度 (HIG 44pt 触达最小值, 不再叠胶囊内边距)
@@ -74,8 +80,10 @@ class ChatFloatingHeader extends StatelessWidget
   static double get effectiveBarHeight =>
       Platform.isIOS ? iosBarHeight : barHeight;
 
-  /// 三枚胶囊统一高度 (等高且紧凑, 两侧宽度=高度 → 正圆); Android 专用
-  static const double pillHeight = 44;
+  /// 三枚胶囊统一高度 (等高, 两侧宽度=高度 → 正圆)。48 而非 44:
+  /// 中间胶囊两行内容 (标题+状态行) 在系统大字体下会撑过 44,
+  /// 导致中间比两侧圆钮高一截 (真机截图实证), 48 留足余量。
+  static const double pillHeight = 48;
 
   /// 平板断点 (pt, 窗口尺寸启发式): 最短边 >= 此值视为 iPad (Material 标准平板断点)。
   /// iPad 分屏 (Split View) 下窗口最短边可低于 600, 但其长边仍 >= 1000
@@ -245,10 +253,18 @@ class ChatFloatingHeader extends StatelessWidget
 
   /// Android: 三段式悬浮胶囊行 (原有设计, 不变)。
   Widget _buildAndroidPillRow(BuildContext context, bool isDark) {
-    // 深色: 实色深底 + blur (不用半透明 surface, 那会偏白); 浅色: 半透明白
-    final bg = isDark
-        ? const Color(0xF008090A)
-        : Colors.white.withValues(alpha: 0.72);
+    final theme = Theme.of(context);
+    // 不透明底: 深色沿用与输入框同色的 surfaceContainerHigh 色调、
+    // 浅色沿用白色, 但把半透明底色在 surface 上混合成实色, 消息上滑
+    // 时不再从胶囊底下透出 (鬼影)。原半透明底 (亮: 白 0.72; 暗:
+    // surfaceContainerHigh 本身带透明度) 在内容滚过时会被透出的文字
+    // 干扰, 故改为实色; 外观与之前基本一致。
+    final bg = Color.alphaBlend(
+      isDark
+          ? theme.colorScheme.surfaceContainerHigh
+          : Colors.white.withValues(alpha: 0.72),
+      theme.colorScheme.surface,
+    );
     final inkColor = isDark ? const Color(0xFFF7F8F8) : Colors.black;
     return SafeArea(
         bottom: false,
@@ -259,7 +275,7 @@ class ChatFloatingHeader extends StatelessWidget
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                // 左圆钮: 菜单 (= 打开会话列表抽屉); 44×44 正圆
+                // 左圆钮: 菜单 (= 打开会话列表抽屉); 48×48 正圆
                 _GlassPill(
                   key: const ValueKey('chatHeaderPillLeft'),
                   bg: bg,
@@ -269,7 +285,7 @@ class ChatFloatingHeader extends StatelessWidget
                     onPressed: onMenuTap,
                     style: IconButton.styleFrom(
                       foregroundColor: inkColor,
-                      minimumSize: const Size(44, 44),
+                      minimumSize: const Size(48, 48),
                       padding: EdgeInsets.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -290,7 +306,7 @@ class ChatFloatingHeader extends StatelessWidget
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 16,
-                          vertical: 3,
+                          vertical: 2,
                         ),
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -304,7 +320,7 @@ class ChatFloatingHeader extends StatelessWidget
                               style: TextStyle(
                                 fontSize: AppTextSizes.titleSm,
                                 fontWeight: FontWeight.w600,
-                                height: 1.2, // 收紧行高, 保证两行内容塞进 44 高
+                                height: 1.15, // 收紧行高, 两行内容塞进 48 高
                                 color: inkColor,
                               ),
                             ),
@@ -324,7 +340,7 @@ class ChatFloatingHeader extends StatelessWidget
                     ),
                   ),
                 ),
-                // Git 工具入口胶囊 (null 不占位); 44×44 正圆
+                // Git 工具入口胶囊 (null 不占位); 48×48 正圆
                 if (onOpenGit != null) ...[
                   _GlassPill(
                     bg: bg,
@@ -338,7 +354,7 @@ class ChatFloatingHeader extends StatelessWidget
                       onPressed: onOpenGit,
                       style: IconButton.styleFrom(
                         foregroundColor: inkColor,
-                        minimumSize: const Size(44, 44),
+                        minimumSize: const Size(48, 48),
                         padding: EdgeInsets.zero,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
@@ -346,7 +362,7 @@ class ChatFloatingHeader extends StatelessWidget
                   ),
                   const SizedBox(width: 12),
                 ],
-                // 右圆钮: 更多菜单; 44×44 正圆
+                // 右圆钮: 更多菜单; 48×48 正圆
                 _GlassPill(
                   key: const ValueKey('chatHeaderPillRight'),
                   bg: bg,
@@ -360,7 +376,7 @@ class ChatFloatingHeader extends StatelessWidget
                     onPressed: () => _openMoreMenu(context),
                     style: IconButton.styleFrom(
                       foregroundColor: inkColor,
-                      minimumSize: const Size(44, 44),
+                      minimumSize: const Size(48, 48),
                       padding: EdgeInsets.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -378,6 +394,10 @@ class ChatFloatingHeader extends StatelessWidget
     final theme = Theme.of(context);
     showModalBottomSheet<void>(
       context: context,
+      constraints: BoxConstraints(
+        maxWidth: 640,
+        minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+      ),
       showDragHandle: true,
       backgroundColor: Color.alphaBlend(
         theme.colorScheme.surfaceContainerHigh,
@@ -403,6 +423,15 @@ class ChatFloatingHeader extends StatelessWidget
                   onNewChat();
                 },
               ),
+              if (onOpenFileTree != null)
+                ListTile(
+                  leading: const Icon(Icons.folder_open_rounded),
+                  title: const Text('文件树'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    onOpenFileTree!();
+                  },
+                ),
               if (onOpenPip != null)
                 ListTile(
                   leading: const Icon(Icons.picture_in_picture_alt_rounded),
@@ -438,10 +467,12 @@ class ChatFloatingHeader extends StatelessWidget
   }
 }
 
-/// 单个悬浮胶囊: 圆角 + 毛玻璃, 无边框 (三段共用)。
-/// 最小高度 44 (三段等高); 宽度贴内容 — 关键是容器不用 alignment
+/// 单个悬浮胶囊: 圆角 + 不透明底, 无边框 (三段共用)。
+/// BackdropFilter 结构保留, 但底色不透明后模糊不再可见 (后续可移除
+/// 以省一层 backdrop 采样)。
+/// 最小高度 48 (三段等高); 宽度贴内容 — 关键是容器不用 alignment
 /// (alignment 会让 Container 撑满父给的宽松约束 → 中间胶囊变全宽的根因)。
-/// 两侧 44×44 时半径钳到半高 → 正圆; 中间内容更高时按内容撑高。
+/// 两侧 48×48 时半径钳到半高 → 正圆; 中间内容更高时按内容撑高。
 class _GlassPill extends StatelessWidget {
   final Color bg;
   final Widget child;

@@ -39,9 +39,13 @@ import 'chat_provider.dart';
 //   - pipPushSchedulerProvider: 节流 500ms shareData 推快照 + 行数变化 resize
 //   - pipLivenessProvider: 悬浮窗被 X 关闭后主引擎收不到通知, 轮询兜底回收
 //   - pipActionPollerProvider: 悬浮窗打开期间 300ms 轮询 SharedPreferences
-//                         动作信箱 (pip.action), 取走即清空 (IPC 契约 v5)
+//                         动作信箱 (pip.action), 取走即清空 (IPC 契约 v5/v6:
+//                         动作集不变, v6 只加快照可选变形字段 mo/fx/fy/tw/th)
 //   - pipActionHandlerProvider: 处理悬浮窗七类动作 (open/home/size/collapse/
-//                         minimize/expand/pillMoved, 信箱轮询喂入)
+//                         minimize/expand/pillMoved, 信箱轮询喂入)。
+//                         v6.6: expand/minimize/collapse 只做状态收敛 —
+//                         视觉 (动画+窗口操作) 由悬浮窗引擎本地执行,
+//                         本侧重放窗口不幂等 (会拽走小窗落好的窗口)。
 //   - openPipOverlay / hidePipOverlay / restorePipFromHidden /
 //     collapsePipToPill / expandPipFromPill: 顶层例程, 供动作处理器与
 //                         main.dart 生命周期复用; Widget 侧 (WidgetRef 无公共
@@ -189,6 +193,23 @@ final pipMonitorProvider = Provider<PipSnapshot>((ref) {
   // 收拢态标志 (v4.1): resize 后悬浮窗引擎 MediaQuery 可能不刷新, 收拢
   // 渲染由快照字段驱动, 不赌窗口尺寸
   final collapsed = ref.watch(pipCollapsedProvider);
+  // v6.3: 目标面板尺寸恒随快照传 (温面板场景的布局尺寸/变形几何全靠它,
+  // 不赌 MediaQuery); 无屏幕记录时不传 (悬浮窗回落布局约束, 老主 App 兼容)
+  final screenDp = ref.watch(pipScreenDpProvider);
+  final step = ref.watch(pipSizeStepProvider);
+  final double? targetW;
+  final double? targetH;
+  if (screenDp != null) {
+    targetW = screenDp.w * pipWindowWidthFractionForStep(step);
+    targetH = pipWindowHeightForStep(
+      ref.watch(pipLinesProvider),
+      step,
+      screenDp.h,
+    );
+  } else {
+    targetW = null;
+    targetH = null;
+  }
   return PipSnapshot(
     v: kPipSnapshotVersion,
     index: pinnedIdx > 0 ? pinnedIdx : 0,
@@ -196,6 +217,8 @@ final pipMonitorProvider = Provider<PipSnapshot>((ref) {
     screenW: screen?.w,
     screenH: screen?.h,
     collapsed: collapsed,
+    targetW: targetW,
+    targetH: targetH,
   );
 });
 
@@ -285,10 +308,28 @@ class PipPushScheduler {
 
   /// 立即推送当前快照 (showOverlay 成功后首推防白屏 / resize 后)。
   /// [ifChangedSince] 非空时内容一致则跳过 (轮询去重, 避免无变化空推)。
-  Future<void> pushNow({String? ifChangedSince}) async {
+  /// [morph] 系参数 (v6): 仅展开/收拢例程的翻转沿一次性携带的变形字段
+  /// (mo + 对应坐标对), 叠加在本帧快照 JSON 上; 流式推送一律不传 (悬浮窗
+  /// 侧 mo 只在翻转沿启动一次变形, 不带 = 只更新数据)。
+  Future<void> pushNow({
+    String? ifChangedSince,
+    String? morph,
+    double? morphX,
+    double? morphY,
+    double? targetW,
+    double? targetH,
+  }) async {
     try {
       final snapshot = _ref.read(pipMonitorProvider);
-      final json = jsonEncode(snapshot.toJson());
+      final map = snapshot.toJson();
+      if (morph != null) {
+        map['mo'] = morph;
+        if (morphX != null) map['fx'] = morphX;
+        if (morphY != null) map['fy'] = morphY;
+        if (targetW != null) map['tw'] = targetW;
+        if (targetH != null) map['th'] = targetH;
+      }
+      final json = jsonEncode(map);
       if (ifChangedSince != null && json == ifChangedSince) return;
       final totalChars = snapshot.sessions.fold<int>(
         0,
@@ -366,8 +407,10 @@ final pipLivenessProvider = Provider<void>((ref) {
 // (overlay_messenger 通道主引擎槽位必须留给原生转发器, 故反向不走 shareData)
 // ================================================================
 
-/// 动作信箱轮询周期
-const Duration _pipActionPollInterval = Duration(milliseconds: 300);
+/// 动作信箱轮询周期。v6.3 调低 (300→100→60→30ms): 点按到变形起播的死区
+/// 主要来自轮询间隔 (最坏 = 一个周期)。prefs.reload+getString 每 30ms 一次
+/// 开销可忽略, 仅悬浮窗打开期间轮询。
+const Duration _pipActionPollInterval = Duration(milliseconds: 30);
 
 /// 悬浮窗打开期间 300ms 轮询动作信箱, 读到动作交给
 /// pipActionHandlerProvider。由 ZcodeApp build watch 激活;
@@ -404,10 +447,10 @@ final pipActionHandlerProvider =
       case PipSizeAction():
         unawaited(_cyclePipSizeStep(ref));
       case PipCollapseAction():
-        // 拖出屏: v5 与最小化同语义 — 收拢成胶囊放记忆位, form=collapsed
-        unawaited(collapsePipToPill(ref));
+      // 拖出屏: 与最小化同语义。v6.6: 视觉 (动画+窗口) 由小窗本地执行,
+      // 这里只做状态收敛 (几何重放不幂等 — 会把已变换窗口的原点当胶囊
+      // 位套公式, 实测把落好的面板向左猛拽 ~50dp)
       case PipMinimizeAction():
-        // 最小化钮: 同上 (form 记忆统一后不再区分"普通收拢/用户隐藏")
         unawaited(collapsePipToPill(ref));
       case PipExpandAction():
         unawaited(expandPipFromPill(ref));
@@ -659,80 +702,51 @@ Future<void> restorePipFromHidden(Ref ref) async {
   await ref.read(pipPushSchedulerProvider).pushNow();
 }
 
-/// 收拢悬浮窗为胶囊 (v5 统一语义: 最小化钮 / 拖出屏收拢两个动作都走这里):
-/// 展开态先记忆展开位置 → resize 108×44 → 胶囊放记忆位 (无记忆顶部居中;
-/// 拖出屏不再贴拖出侧, 位置语义统一由用户拖拽记忆承载) →
-/// form=collapsed 持久化 + mode=collapsed + 重推快照。
-/// 原生 resizeOverlay/moveOverlay 均传逻辑 dp (原生侧 dpToPx 换算一次)。
+/// 收拢状态收敛 (v6.6): 视觉 (变形动画 + 裁剪) 由悬浮窗引擎本地执行
+/// (_collapseLocally → 结束帧裁剪 + pillMoved 回传落点), 本例程只收敛
+/// 状态: form/mode/collapsed provider、form 持久化、快照重推。
+/// 胶囊落点记忆由 pillMoved 动作独立更新 (_persistPipPillPos)。
+/// 历史教训: 这里曾按同公式重放窗口操作求"幂等收敛", 但小窗本地已把
+/// 窗口变换后, 本侧读到的窗口原点语义已变 (面板原点≠胶囊位), 重放会把
+/// 落好的窗口拽去错误位置 — 状态收敛绝不碰窗口。
 Future<void> collapsePipToPill(Ref ref) async {
   if (!ref.read(pipOverlayActiveProvider)) return;
-  final screen = ref.read(pipScreenDpProvider);
-  if (screen == null) {
-    appLog.w('[Pip] 收拢跳过: 无屏幕尺寸记录');
-    return;
-  }
-  final pip = ref.read(pipServiceProvider);
-  // 展开态先记忆位置 (恢复展开时 move 回去); 已是胶囊则位置没变无需重记
-  if (ref.read(pipModeProvider) == PipMode.expanded) {
-    final pos = await pip.getOverlayPosition();
-    if (pos != null) ref.read(pipExpandedPosProvider.notifier).state = pos;
-  }
-  final pill = _pipPillPlacement(ref, screen.w);
-  await pip.resize(pipCollapsedWidth.round(), pipCollapsedHeight.round());
-  await pip.moveOverlay(pill);
-  // form 记忆 = 用户最后主动选择的形态: 收拢后自动打开/后台恢复仍弹胶囊,
-  // 直到点胶囊展开才翻回 expanded (持久化跨进程生效)
   ref.read(pipFormProvider.notifier).state = PipForm.collapsed;
   unawaited(persistPipForm(PipForm.collapsed));
   ref.read(pipModeProvider.notifier).state = PipMode.collapsed;
-  // 收拢标志随快照推送驱动悬浮窗切换胶囊渲染 (MediaQuery 不刷新也可靠)
   ref.read(pipCollapsedProvider.notifier).state = true;
   await ref.read(pipPushSchedulerProvider).pushNow();
-  appLog.d('[Pip] 收拢为胶囊 x=${pill.x} y=${pill.y}');
+  appLog.d('[Pip] 收拢状态收敛 (小窗本地已执行视觉)');
 }
 
-/// 在胶囊当前位置原地展开 (点胶囊):
-/// 胶囊中心 = 当前窗口位置 (getOverlayPosition — 用户可能刚拖过, 拿不到用
-/// 胶囊记忆位/默认位兜底) + (54, 22); 小窗顶部中点对齐胶囊中心, 顶部与胶囊
-/// 齐平: x = 中心x - W/2, y = 胶囊 y; 钳回屏内后 resize + move。
-/// form=expanded 持久化 (点胶囊 = 用户主动选展开形态)。
-/// 展开不做 move 动画 — 原生窗口无过渡, 多步插值逐帧 resize/move 反而抖。
+/// 展开状态收敛 (v6.6): 视觉 (变形动画 + 原子 resizeMove 换框) 由悬浮窗
+/// 引擎本地执行 (_expandLocally), 本例程只收敛状态: form/mode/collapsed
+/// provider、form 持久化、展开位置记忆、scheduler 宽度记录、快照重推。
+/// 历史教训: 这里曾按同公式重放 resizeMove 求"幂等收敛", 但小窗本地已把
+/// 窗口换成面板后, getOverlayPosition 返回的是面板原点, 被当胶囊位套
+/// 公式 → x 钳 0 → 把落好的面板向左猛拽 (胶囊离屏心越远拽得越多, 实测
+/// 一例 51dp = "展开后左抽") — 状态收敛绝不碰窗口。
 Future<void> expandPipFromPill(Ref ref) async {
   if (!ref.read(pipOverlayActiveProvider)) return;
   final screen = ref.read(pipScreenDpProvider);
-  if (screen == null) {
-    appLog.w('[Pip] 恢复展开跳过: 无屏幕尺寸记录');
-    return;
-  }
   final pip = ref.read(pipServiceProvider);
-  final step = ref.read(pipSizeStepProvider);
-  final lines = ref.read(pipLinesProvider);
-  final widthDp = screen.w * pipWindowWidthFractionForStep(step);
-  final heightDp = pipWindowHeightForStep(lines, step, screen.h);
-  // 胶囊左上角: 窗口实际位置优先 (点胶囊时窗口就在胶囊位), 记忆位/默认位兜底
-  final pill = await pip.getOverlayPosition() ??
-      _pipPillPlacement(ref, screen.w);
-  // 小窗顶部中点对齐胶囊中心; 变大后钳回屏内 (胶囊贴边时窗口必须整体可见)
-  final centerX = pill.x + pipCollapsedWidth / 2;
-  final maxX = (screen.w - widthDp).clamp(0.0, screen.w);
-  final maxY = (screen.h - heightDp).clamp(0.0, screen.h);
-  final x = (centerX - widthDp / 2).clamp(0.0, maxX).toDouble();
-  final y = pill.y.clamp(0.0, maxY).toDouble();
-  await pip.resize(widthDp.round(), heightDp.round());
-  await pip.moveOverlay(OverlayPosition(x, y));
-  // 新展开位置记忆 = 本次实际落位 (下次收拢→展开回到视觉连续的位置)
-  ref.read(pipExpandedPosProvider.notifier).state = OverlayPosition(x, y);
+  // 展开位置记忆 (小窗已完成换框, 记录现状供隐藏恢复/下次收拢参考)
+  final pos = await pip.getOverlayPosition();
+  if (pos != null) ref.read(pipExpandedPosProvider.notifier).state = pos;
   ref.read(pipFormProvider.notifier).state = PipForm.expanded;
   unawaited(persistPipForm(PipForm.expanded));
   ref.read(pipModeProvider.notifier).state = PipMode.expanded;
   ref.read(pipCollapsedProvider.notifier).state = false;
-  // 同步 scheduler 的窗口宽度记录 (后续行数变化 resize 用) + 重推防白屏
-  ref.read(pipPushSchedulerProvider).configure(
-    windowWidthPx: (widthDp * screen.dpr).round(),
-    devicePixelRatio: screen.dpr,
-  );
+  if (screen != null) {
+    final widthDp =
+        screen.w * pipWindowWidthFractionForStep(ref.read(pipSizeStepProvider));
+    ref.read(pipPushSchedulerProvider).configure(
+      windowWidthPx: (widthDp * screen.dpr).round(),
+      devicePixelRatio: screen.dpr,
+    );
+  }
   await ref.read(pipPushSchedulerProvider).pushNow();
-  appLog.d('[Pip] 胶囊位原地展开 step=$step x=$x y=$y w=${widthDp.round()} h=${heightDp.round()}');
+  appLog.d('[Pip] 展开状态收敛 (小窗本地已执行视觉)');
 }
 
 /// 双击循环尺寸档位: step=(step+1)%4 → 持久化 → resize 新宽高 (逻辑 dp) →

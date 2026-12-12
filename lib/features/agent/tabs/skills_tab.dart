@@ -7,8 +7,8 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../shared/theme/app_design_tokens.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../widgets/caps_page_chrome.dart';

@@ -6,10 +6,10 @@ import '../../core/logging/app_logger.dart';
 import '../../core/relay/relay_auth_error.dart';
 import '../../features/auth/connect_device.dart';
 import '../../features/auth/connect_failure.dart';
-import '../../features/auth/screens/login_screen.dart';
 import '../../features/auth/screens/account_login_screen.dart';
-import '../../features/auth/screens/connect_failure_view.dart';
 import '../../features/auth/screens/device_picker_screen.dart';
+import '../../features/auth/screens/login_screen.dart';
+import '../../features/auth/screens/connect_failure_view.dart';
 import '../../features/chat/screens/usage_page.dart';
 import '../../features/auth/screens/splash_screen.dart';
 import '../../features/chat/screens/chat_screen.dart';
@@ -40,8 +40,12 @@ class AppRoutes {
   static const String browser = '/browser';
 }
 
+/// 根 Navigator (启动自动检查更新等全局弹窗用)
+final rootNavigatorKey = GlobalKey<NavigatorState>();
+
 /// GoRouter 配置
 final goRouterProvider = GoRouter(
+  navigatorKey: rootNavigatorKey,
   initialLocation: AppRoutes.splash,
   routes: [
     GoRoute(
@@ -182,7 +186,26 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
         ref.read(connectEvidenceProvider.notifier).state =
             evidence!.withoutProviderSwitchFlag;
       }
-      final entry = await pickEntryWorkspace(workspaces ?? const []);
+      var entry = await pickEntryWorkspace(workspaces ?? const []);
+      // 没有项目工作区: 桌面端可能只开着草稿对话 — 借它开桥, 读到全局项目树
+      // (含历史项目) 后再定入口; 一个项目都没有就进那个草稿对话
+      final host = ref.read(workspaceListProvider.notifier).bridgeHost;
+      if (entry == null && host != null) {
+        final repo = ref.read(workspaceRepositoryProvider);
+        if (repo != null) {
+          try {
+            await repo.openWorkspace(host.workspaceIdentity);
+          } catch (e) {
+            appLog.w('[Home] 工作区 bridge 打开失败 (不阻塞): $e');
+          }
+          await ref.read(workspaceListProvider.notifier).loadTree();
+          if (!mounted) return;
+          entry = await pickEntryWorkspace(
+            ref.read(workspaceListProvider).valueOrNull ?? const [],
+          );
+        }
+        entry ??= host;
+      }
       if (!mounted) return;
       if (entry != null) {
         ref.read(selectedWorkspaceProvider.notifier).state = entry;
@@ -190,20 +213,20 @@ class _HomeRedirectScreenState extends ConsumerState<HomeRedirectScreen> {
           '${AppRoutes.chat}?workspace=${Uri.encodeComponent(entry.workspaceKey)}',
         );
       } else {
-        setState(() => _error = '暂无可用工作区, 请确认桌面端在线后重试');
+        setState(() => _error = '电脑端没有打开的工作区。请在电脑端 ZCode 打开一个项目或对话，然后重试');
       }
     } catch (e) {
       appLog.w('[Home] 工作区加载失败: $e');
       if (!mounted) return;
-      setState(() => _error = '连接失败: $e');
+      setState(() => _error = '连接失败，请确认桌面端在线后重试');
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppColors.darkBg,
-      body: Center(
+      body: SafeArea(
+        // 出错时用统一的空状态组件 (跟随主题, 深浅色都对); 内容不足一屏时垂直居中
         child: _error == null
             ? Column(
                 mainAxisAlignment: MainAxisAlignment.center,

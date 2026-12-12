@@ -2,13 +2,25 @@
 // (不跑 golden; 只验结构存在性与回调触发; 弹窗已并入 UsageDetailSheet
 //  的「本会话 Token」区块)
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:zcode_app/core/services/glm_quota_service.dart';
+import 'package:zcode_app/providers/app_providers.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:zcode_app/features/chat/widgets/chat_floating_header.dart';
 import 'package:zcode_app/features/chat/widgets/composer.dart';
 
-Widget _wrap(Widget child) => MaterialApp(
-  home: Scaffold(body: Center(child: child)),
+/// 用量详情弹窗内的 GLM 区块直接订阅 glmQuotaProvider；测试里用
+/// 空凭据/无会话的 notifier 截断，不走真实凭据与会话链。
+Widget _wrap(Widget child) => ProviderScope(
+  overrides: [
+    glmQuotaProvider.overrideWith(
+      (ref) => GlmQuotaNotifier(null, GlmQuotaService(), null),
+    ),
+  ],
+  child: MaterialApp(
+    home: Scaffold(body: Center(child: child)),
+  ),
 );
 
 void main() {
@@ -116,6 +128,47 @@ void main() {
     await tester.tap(find.text('悬浮窗监视'));
     await tester.pumpAndSettle();
     expect(pipTaps, 1);
+  });
+
+  testWidgets('更多菜单含「文件树」项且点击触发 onOpenFileTree', (tester) async {
+    var opened = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          appBar: ChatFloatingHeader(
+            title: 't',
+            onMenuTap: () {},
+            onNewChat: () {},
+            onOpenFileTree: () => opened++,
+            onOpenSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    expect(find.text('文件树'), findsOneWidget);
+    await tester.tap(find.text('文件树'));
+    await tester.pump();
+    expect(opened, 1);
+  });
+
+  testWidgets('onOpenFileTree 为 null 时不渲染「文件树」项', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          appBar: ChatFloatingHeader(
+            title: 't',
+            onMenuTap: () {},
+            onNewChat: () {},
+            onOpenSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    expect(find.text('文件树'), findsNothing);
   });
 
   testWidgets('用量详情: 压缩按钮关闭弹窗并触发 onCompact', (tester) async {

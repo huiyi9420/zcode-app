@@ -1,0 +1,104 @@
+name: Build iOS unsigned package
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'sync/ios-*'
+    tags:
+      - 'ios-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify iOS version and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^version:/ { print $2; exit }' pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "ios-v$version" ]]
+          fi
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Set up Flutter 3.44.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch 3.44.2 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = c9a6c484230f8b5e408ec57be1ef71dee1e77020
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          pod --version
+      - name: Build unsigned TIPA and IPA
+        shell: bash
+        env:
+          PUB_HOSTED_URL: https://pub.dev
+          FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+          CI: 'true'
+        run: |
+          set -euo pipefail
+          # The checked-in lockfile uses the local China mirror. Change only the
+          # host in the disposable runner checkout; retain all versions/hashes.
+          python3 - <<'PY'
+          from pathlib import Path
+          lock = Path('pubspec.lock')
+          lock.write_text(lock.read_text().replace('https://pub.flutter-io.cn', 'https://pub.dev'))
+          PY
+          flutter pub get --enforce-lockfile
+          FLUTTER="$(command -v flutter)" tool/build_tipa.sh
+          cmp "dist/zcode-$PACKAGE_VERSION.ipa" "dist/zcode-$PACKAGE_VERSION.tipa"
+          (
+            cd dist
+            shasum -a 256 "zcode-$PACKAGE_VERSION.ipa" "zcode-$PACKAGE_VERSION.tipa" > SHA256SUMS.txt
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-packages
+          path: |
+            dist/*.tipa
+            dist/*.ipa
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-build-log
+          path: build/ios-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-packages
+          path: dist
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/*.ipa dist/*.tipa dist/SHA256SUMS.txt \
+            --verify-tag --draft --title "ZCode iOS ${GITHUB_REF_NAME#ios-v}" \
+            --notes "未签名 iOS 包：TIPA 供 TrollStore；IPA 需自行重签或在兼容环境安装。"

@@ -9,7 +9,7 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/theme/app_design_tokens.dart';
 
 /// 能力页自定义头部 (替代传统 AppBar 背景条)
 ///

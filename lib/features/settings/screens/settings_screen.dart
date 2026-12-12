@@ -1,8 +1,14 @@
+import 'dart:io';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/logging/app_logger.dart';
 import '../../../core/relay/relay_protocol.dart';
 import '../../../core/feedback/notification_sound.dart';
 import '../../../core/services/display_service.dart';
@@ -10,13 +16,13 @@ import '../../../core/services/pip_service.dart';
 import '../../../core/services/update_service.dart';
 import '../../../core/storage/secure_storage.dart';
 import '../../../providers/app_providers.dart';
+import '../../../shared/theme/app_router.dart';
 import '../../../providers/pip_providers.dart';
 import '../../../shared/theme/app_design_tokens.dart';
-import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../../../shared/widgets/update_dialog.dart';
 import '../../agent/screens/cap_pages.dart';
 import '../../agent/widgets/caps_page_chrome.dart';
-import 'connections_screen.dart';
+import '../../chat/screens/usage_stats_page.dart';
 import 'remote_settings_screen.dart';
 
 /// 设置页 — DNA 提取自参考截图 (hallmark study):
@@ -25,10 +31,8 @@ import 'remote_settings_screen.dart';
 /// - 行: 描边图标 20 + 标题 14 + 右灰值 13/细箭头 18, 行高 ~44 (紧凑)
 /// - 底部独立操作卡 (断开连接): 黑字 + logout 图标, 无箭头, 乐观执行 + 撤销
 class SettingsScreen extends ConsumerStatefulWidget {
-  const SettingsScreen({super.key});
-
-  /// iPad 宽屏下内容区最大宽度 (手机窄屏自然收缩, 卡片不横向拉伸)
   static const double maxContentWidth = 720;
+  const SettingsScreen({super.key});
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -60,17 +64,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     final user = session.valueOrNull;
     final userName = user?.deviceName ?? '未登录';
-    final deviceId = user?.deviceSid ?? '—';
+    final connectionLabel = connectionAsync.maybeWhen(
+      data: (state) => switch (state) {
+        RelayConnectionState.ready => '已连接到 ZCode',
+        RelayConnectionState.connecting => '正在连接...',
+        RelayConnectionState.reconnecting => '正在重连...',
+        RelayConnectionState.disconnected => '未连接',
+        _ => '—',
+      },
+      orElse: () => '—',
+    );
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: CapsPageHeader.overlayStyle(context),
       child: Scaffold(
-        appBar: const CapsPageHeader(title: '设置', plain: true),
-        // iPad 宽屏: 列表居中限宽, 分组卡片不横向拉伸破相 (手机窄屏自然收缩)
+        appBar: const CapsPageHeader(title: '设置'),
         body: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              maxWidth: SettingsScreen.maxContentWidth,
+            constraints: BoxConstraints(
+              maxWidth: Platform.isIOS
+                  ? SettingsScreen.maxContentWidth
+                  : double.infinity,
             ),
             child: ListView(
               padding: const EdgeInsets.fromLTRB(
@@ -80,24 +94,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 AppSpacing.xxl,
               ),
               children: [
-                // 用户卡 — 头像 + 设备名/SID + 连接状态; 整卡点击 → 远程连接管理
+                _sectionLabel(context, '账户'),
                 _SettingsCard(
-                  child: InkWell(
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const ConnectionsScreen(),
-                      ),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(AppSpacing.md),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
+                  child: Column(
+                    children: [
+                      // 个人账号信息行: 头像 + 账号名 + 连接状态 (点进设备选择)
+                      InkWell(
+                        onTap: () => context.go(AppRoutes.devicePicker),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.lg,
+                            vertical: 12,
+                          ),
+                          child: Row(
                             children: [
                               Container(
-                                width: 44,
-                                height: 44,
+                                width: 40,
+                                height: 40,
                                 decoration: const BoxDecoration(
                                   color: AppColors.accent,
                                   shape: BoxShape.circle,
@@ -105,7 +118,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 child: const Icon(
                                   Icons.person_outline,
                                   color: Colors.white,
-                                  size: 22,
+                                  size: 20,
                                 ),
                               ),
                               const SizedBox(width: AppSpacing.md),
@@ -120,83 +133,56 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                             fontWeight: FontWeight.w600,
                                           ),
                                     ),
+                                    const SizedBox(height: 2),
                                     Text(
-                                      'SID · $deviceId',
-                                      style: AppText.mono(
-                                        context,
-                                        size: AppTextSizes.monoXs,
+                                      connectionLabel,
+                                      style: TextStyle(
+                                        fontSize: AppTextSizes.label,
                                         color:
                                             theme.colorScheme.onSurfaceVariant,
                                       ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
                                     ),
                                   ],
                                 ),
                               ),
+                              const SizedBox(width: AppSpacing.sm),
                               Icon(
                                 Icons.chevron_right,
-                                size: 20,
-                                color: theme.colorScheme.onSurfaceVariant,
+                                size: 18,
+                                color:
+                                    Theme.of(context).brightness ==
+                                        Brightness.dark
+                                    ? AppColors.darkInkLabel
+                                    : AppColors.lightInkLabel,
                               ),
                             ],
                           ),
-                          const SizedBox(height: AppSpacing.md),
-                          // 连接状态 pill (mono)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: AppSpacing.sm,
-                              vertical: AppSpacing.xs,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(AppRadius.sm),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.cloud_done_outlined,
-                                  size: 14,
-                                  color: connectionAsync.maybeWhen(
-                                    data: (s) => s == RelayConnectionState.ready
-                                        ? AppColors.success
-                                        : AppColors.warning,
-                                    orElse: () => AppColors.warning,
-                                  ),
-                                ),
-                                const SizedBox(width: AppSpacing.xs),
-                                Text(
-                                  connectionAsync.maybeWhen(
-                                    data: (state) {
-                                      final s = state;
-                                      return switch (s) {
-                                        RelayConnectionState.ready =>
-                                          '已连接到 ZCode',
-                                        RelayConnectionState.connecting =>
-                                          '正在连接...',
-                                        RelayConnectionState.reconnecting =>
-                                          '正在重连...',
-                                        RelayConnectionState.disconnected =>
-                                          '未连接',
-                                        _ => '—',
-                                      };
-                                    },
-                                    orElse: () => '—',
-                                  ),
-                                  style: AppText.mono(
-                                    context,
-                                    size: AppTextSizes.monoXs,
-                                    color: theme.colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          // GLM 用量已下线 (用量见聊天页顶部 UsagePill), 仅保留「通用 · GLM 配置」
-                        ],
+                        ),
                       ),
-                    ),
+                      _SettingsRow(
+                        icon: Icons.swap_horiz_rounded,
+                        title: '切换设备',
+                        onTap: () => context.go(AppRoutes.devicePicker),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.key_outlined,
+                        title: 'GLM 配置',
+                        value:
+                            (ref.watch(glmCredentialProvider)?.isValid ?? false)
+                            ? '已配置'
+                            : '未配置',
+                        onTap: () => _showGlmCredentialEditor(context, ref),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.bar_chart_rounded,
+                        title: '使用统计',
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const UsageStatsPage(),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
 
@@ -264,7 +250,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                 ),
 
-                _sectionLabel(context, '通用'),
+                _sectionLabel(context, '应用'),
                 _SettingsCard(
                   child: Column(
                     children: [
@@ -274,23 +260,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         value: themeModeLabel(ref.watch(themeModeProvider)),
                         onTap: () => _showThemePicker(context, ref),
                       ),
-                      _SettingsRow(
-                        icon: Icons.picture_in_picture_alt_outlined,
-                        title: '悬浮窗行数',
-                        value: '${ref.watch(pipLinesProvider)} 行',
-                        onTap: () => _showPipLinesPicker(context, ref),
-                      ),
+                      if (Platform.isAndroid)
+                        _SettingsRow(
+                          icon: Icons.picture_in_picture_alt_outlined,
+                          title: '悬浮窗行数',
+                          value: '${ref.watch(pipLinesProvider)} 行',
+                          onTap: () => _showPipLinesPicker(context, ref),
+                        ),
                       // 后台自动打开小窗 (悬浮窗 v2): 切后台且有进行中会话时自动
                       // 弹出; 无悬浮窗权限静默跳过只落日志, 不打扰
-                      _SettingsRow(
-                        icon: Icons.add_to_home_screen_outlined,
-                        title: '后台自动打开小窗',
-                        subtitle: '切到其他应用时自动弹出悬浮窗 (需有进行中会话)',
-                        trailing: Switch(
-                          value: ref.watch(pipAutoOpenProvider),
-                          onChanged: (v) => _applyPipAutoOpen(ref, v),
+                      if (Platform.isAndroid)
+                        _SettingsRow(
+                          icon: Icons.add_to_home_screen_outlined,
+                          title: '后台自动打开小窗',
+                          subtitle: '切到其他应用时自动弹出悬浮窗 (需有进行中会话)',
+                          trailing: Switch(
+                            value: ref.watch(pipAutoOpenProvider),
+                            onChanged: (v) => _applyPipAutoOpen(ref, v),
+                          ),
                         ),
-                      ),
                       _SettingsRow(
                         icon: Icons.brightness_high_outlined,
                         title: '屏幕常亮',
@@ -326,15 +314,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           );
                         },
                       ),
-                      _SettingsRow(
-                        icon: Icons.key_outlined,
-                        title: 'GLM 配置',
-                        value:
-                            (ref.watch(glmCredentialProvider)?.isValid ?? false)
-                            ? '已配置'
-                            : '未配置',
-                        onTap: () => _showGlmCredentialEditor(context, ref),
-                      ),
                     ],
                   ),
                 ),
@@ -351,10 +330,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           value: 'v${snap.data ?? '…'}',
                         ),
                       ),
+                      if (Platform.isAndroid)
+                        _SettingsRow(
+                          icon: Icons.system_update_alt,
+                          title: '检查更新',
+                          onTap: () => _checkUpdate(context),
+                        ),
                       _SettingsRow(
-                        icon: Icons.system_update_alt,
-                        title: '检查更新',
-                        onTap: () => _checkUpdate(context),
+                        icon: Icons.description_outlined,
+                        title: '开源协议',
+                        value: 'MIT',
+                        onTap: () => _showLicenseDialog(context),
                       ),
                       _SettingsRow(
                         icon: Icons.code_outlined,
@@ -362,24 +348,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         onTap: () =>
                             _openUrl('https://github.com/by-yitong/zcode-app'),
                       ),
+                      if (Platform.isAndroid)
+                        _SettingsRow(
+                          icon: Icons.bug_report_outlined,
+                          title: '导出连接凭证 (调试)',
+                          value: '复制',
+                          onTap: () => _exportCredentials(context, ref),
+                        ),
                       _SettingsRow(
-                        icon: Icons.description_outlined,
-                        title: '开源协议',
-                        value: 'MIT',
-                        onTap: () => _showLicenseDialog(context),
+                        icon: Icons.article_outlined,
+                        title: '导出调试日志',
+                        value: '复制',
+                        onTap: () => _exportLogs(context),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.logout,
+                        title: '断开连接',
+                        showChevron: false,
+                        onTap: () => _logout(context, ref),
                       ),
                     ],
-                  ),
-                ),
-
-                const SizedBox(height: AppSpacing.lg),
-                // 断开连接 — 底部独立操作卡 (对齐截图退出登录: 黑字 logout, 无箭头)
-                _SettingsCard(
-                  child: _SettingsRow(
-                    icon: Icons.logout,
-                    title: '断开连接',
-                    showChevron: false,
-                    onTap: () => _logout(context, ref),
                   ),
                 ),
               ],
@@ -411,10 +399,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   /// 断开连接 — 乐观执行 + 5s 撤销 (hallmark: 可逆操作不弹确认框)。
-  /// 撤销用断开前的会话对象 loginWithSession 原样恢复。
+  /// 一并清账号凭据 + 上次设备 (否则下次启动会凭账号直达设备选择页);
+  /// 撤销时三样 (会话/账号/上次设备) 原样恢复。
   Future<void> _logout(BuildContext context, WidgetRef ref) async {
     final session = ref.read(sessionProvider).valueOrNull;
+    final authRepo = ref.read(authRepositoryProvider);
+    final storage = ref.read(secureStorageProvider);
+    // 先取快照再清理 (撤销恢复用)
+    final account = await authRepo.restoreAccount();
+    final lastDevice = await storage.getLastDevice();
+
     await ref.read(sessionProvider.notifier).logout();
+    await authRepo.clearAccount();
+    await storage.clearLastDevice();
+
     if (!context.mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -426,24 +424,106 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ? null
               : SnackBarAction(
                   label: '撤销',
-                  onPressed: () => ref
-                      .read(sessionProvider.notifier)
-                      .loginWithSession(session),
+                  onPressed: () async {
+                    if (account != null) await authRepo.saveAccount(account);
+                    if (lastDevice != null) {
+                      await storage.saveLastDevice(lastDevice);
+                    }
+                    await ref
+                        .read(sessionProvider.notifier)
+                        .loginWithSession(session);
+                  },
                 ),
         ),
       );
   }
 
-  /// 打开链接 — 共享分流: http(s) → 站内浏览器; 其余 scheme → 系统外开
-  Future<void> _openUrl(String url) => openLinkInApp(context, url);
+  /// 打开外部链接 (浏览器 / GitHub app)
+  Future<void> _openUrl(String url) async {
+    final uri = Uri.parse(url);
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // 无可处理的应用时静默忽略
+    }
+  }
+
+  /// 导出连接凭证 (调试用): device_sid/mid/deviceName/appVersion + 账号 JWT。
+  /// 含敏感凭据, 仅本人调试自用, 不要分享给他人。
+  Future<void> _exportCredentials(BuildContext context, WidgetRef ref) async {
+    final storage = ref.read(secureStorageProvider);
+    final session = await storage.getSession();
+    final account = await storage.getAccount();
+    if (session == null || !session.isValid || account == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('未登录，无可导出凭证')));
+      return;
+    }
+    final payload = jsonEncode({
+      'origin': 'https://zcode.z.ai',
+      'deviceSid': session.deviceSid,
+      'mid': session.mid,
+      'deviceName': session.deviceName,
+      'appVersion': session.appVersion,
+      'jwt': account.jwt,
+    });
+    await Clipboard.setData(ClipboardData(text: payload));
+    if (!context.mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('连接凭证已复制'),
+        content: const Text(
+          '剪贴板里是 JSON (deviceSid/mid/jwt)。仅用于协议调试，'
+          '请勿转发他人; 调试完成后可重新登录使该 JWT 失效。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 导出调试日志: 复制进程内日志缓冲全文 (含 relay 协议日志), 便于排查。
+  /// 复制后清空缓冲, 下次导出只含新问题。
+  void _exportLogs(BuildContext context) {
+    final text = appLog.exportLog();
+    if (text.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('暂无日志')));
+      return;
+    }
+    Clipboard.setData(ClipboardData(text: text));
+    appLog.clearLog();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已复制 ${text.length} 字符日志 (缓冲已清空)'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
 
   /// 手动检查更新 (GitHub Releases)
   Future<void> _checkUpdate(BuildContext context) async {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('正在检查更新…'), duration: Duration(seconds: 1)),
     );
-    final info = await UpdateService.check();
+    final (:info, :ok) = await UpdateService.checkDetailed();
     if (!context.mounted) return;
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('检查更新失败，请检查网络后重试'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
     if (info == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -489,6 +569,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   void _showThemePicker(BuildContext context, WidgetRef ref) {
     showModalBottomSheet<void>(
       context: context,
+      constraints: BoxConstraints(
+        maxWidth: 640,
+        minHeight:
+            MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+      ),
       showDragHandle: true,
       // ⚠️ 不透明背景, 避免深色主题的半透明 surface 透出底层卡片重叠。
       backgroundColor: Theme.of(context).brightness == Brightness.dark
@@ -591,7 +676,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: Text(
-                    '画中画小窗正文的可视行数, 修改后即时生效',
+                    '画中画小窗正文的可视行数，修改后即时生效',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
@@ -670,6 +755,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 /// 用 Material 而非 Container: 行内 InkWell 的水波纹才能透出。
 class _SettingsCard extends StatelessWidget {
   final Widget child;
+
   const _SettingsCard({required this.child});
 
   @override
@@ -794,6 +880,8 @@ Future<void> _showGlmCredentialEditor(
   );
   final apiKeyCtrl = TextEditingController(text: cred?.apiKey);
   var obscure = true;
+  String? sheetError;
+  var saved = false;
 
   final theme = Theme.of(context);
 
@@ -824,7 +912,7 @@ Future<void> _showGlmCredentialEditor(
                 const SizedBox(height: 4),
                 Text(
                   'API Key 在智谱开放平台 → API Keys 获取。'
-                  '默认走 open.bigmodel.cn, z.ai 国际站可改 Base URL。',
+                  '默认走 open.bigmodel.cn，z.ai 国际站可改 Base URL。',
                   style: theme.textTheme.bodySmall,
                 ),
                 const SizedBox(height: 16),
@@ -854,6 +942,15 @@ Future<void> _showGlmCredentialEditor(
                     ),
                   ),
                 ),
+                if (sheetError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    sheetError!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: AppColors.danger,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 16),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -876,13 +973,31 @@ Future<void> _showGlmCredentialEditor(
                       const SizedBox.shrink(),
                     FilledButton(
                       onPressed: () async {
+                        // 保存前校验, 不合格就地提示、不关闭弹窗。
+                        final baseUrl = baseUrlCtrl.text.trim();
+                        final apiKey = apiKeyCtrl.text.trim();
+                        String? error;
+                        if (apiKey.isEmpty) {
+                          error = '请填写 API Key';
+                        } else {
+                          final uri = Uri.tryParse(baseUrl);
+                          if (baseUrl.isEmpty ||
+                              uri == null ||
+                              !uri.isAbsolute ||
+                              uri.scheme != 'https' ||
+                              uri.host.isEmpty) {
+                            error = 'Base URL 不合法，请填写 https 开头的完整地址';
+                          }
+                        }
+                        if (error != null) {
+                          setSheetState(() => sheetError = error);
+                          return;
+                        }
                         await ref
                             .read(glmCredentialProvider.notifier)
-                            .save(
-                              baseUrl: baseUrlCtrl.text,
-                              apiKey: apiKeyCtrl.text,
-                            );
+                            .save(baseUrl: baseUrl, apiKey: apiKey);
                         await ref.read(glmQuotaProvider.notifier).refresh();
+                        saved = true;
                         if (sheetContext.mounted) Navigator.pop(sheetContext);
                       },
                       child: const Text('保存'),
@@ -897,6 +1012,11 @@ Future<void> _showGlmCredentialEditor(
       );
     },
   );
+  if (saved && context.mounted) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('GLM 凭据已保存')));
+  }
 }
 
 /// MIT 协议全文 (与仓库根 LICENSE 一致)

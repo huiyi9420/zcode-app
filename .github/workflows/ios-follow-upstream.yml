@@ -1,0 +1,135 @@
+name: Follow upstream Android for iOS
+on:
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-upstream-follow
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.event_name == 'workflow_dispatch' || vars.IOS_AUTO_FOLLOW == 'true'
+    runs-on: macos-26
+    timeout-minutes: 50
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: prepare
+        name: Prepare a clean merge of the latest stable upstream tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          tag=$(curl --fail --silent --show-error --max-time 25 --retry 2 \
+            https://api.github.com/repos/by-yitong/zcode-app/releases/latest |
+            jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c ios-follow-candidate
+          tool/prepare_ios_follow.sh "$tag"
+          head=$(git rev-parse HEAD)
+          if [[ "$head" == "$base" ]]; then
+            echo "No upstream version change." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version=$(awk '/^version:/ { print $2; exit }' pubspec.yaml)
+          mkdir -p "$RUNNER_TEMP/ios-candidate"
+          git bundle create "$RUNNER_TEMP/ios-candidate/candidate.bundle" refs/heads/ios-follow-candidate "^$base"
+          printf '%s\n' "$base" > "$RUNNER_TEMP/ios-candidate/base.txt"
+          printf '%s\n' "$head" > "$RUNNER_TEMP/ios-candidate/head.txt"
+          printf '%s\n' "$version" > "$RUNNER_TEMP/ios-candidate/version.txt"
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - name: Set up pinned Flutter
+        if: steps.prepare.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch 3.44.2 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = c9a6c484230f8b5e408ec57be1ef71dee1e77020
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+      - name: Test and build without write access
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          PUB_HOSTED_URL: https://pub.dev
+          FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+          CI: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '' 's|https://pub.flutter-io.cn|https://pub.dev|g' pubspec.lock
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+          flutter test --no-pub
+          FLUTTER="$(command -v flutter)" tool/build_tipa.sh
+          cmp "dist/zcode-$PACKAGE_VERSION.ipa" "dist/zcode-$PACKAGE_VERSION.tipa"
+          cp "dist/zcode-$PACKAGE_VERSION.ipa" "dist/zcode-$PACKAGE_VERSION.tipa" "$RUNNER_TEMP/ios-candidate/"
+          (
+            cd "$RUNNER_TEMP/ios-candidate"
+            shasum -a 256 "zcode-$PACKAGE_VERSION.ipa" "zcode-$PACKAGE_VERSION.tipa" > SHA256SUMS.txt
+            shasum -a 256 candidate.bundle > bundle.sha256
+          )
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: verified-ios-candidate
+          path: ${{ runner.temp }}/ios-candidate/
+          if-no-files-found: error
+
+  publish:
+    needs: candidate
+    if: needs.candidate.outputs.ready == 'true' && vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ios-candidate
+          path: ${{ runner.temp }}/ios-candidate
+      - name: Promote candidate and publish its verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLIC_RELEASE: ${{ vars.IOS_PUBLIC_RELEASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          a="$RUNNER_TEMP/ios-candidate"
+          candidate_base=$(<"$a/base.txt")
+          candidate_head=$(<"$a/head.txt")
+          version=$(<"$a/version.txt")
+          [[ "$candidate_base" == "$GITHUB_SHA" && "$candidate_head" =~ ^[0-9a-f]{40}$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="ios-v$version"
+          (cd "$a" && sha256sum -c SHA256SUMS.txt && sha256sum -c bundle.sha256)
+          git -c core.hooksPath=/dev/null fetch "$a/candidate.bundle" refs/heads/ios-follow-candidate
+          [[ "$candidate_head" == "$(git rev-parse FETCH_HEAD)" ]]
+          [[ "$candidate_base" == "$(git rev-parse "$candidate_head^1")" ]]
+          [[ "$version" == "$(git show "$candidate_head:pubspec.yaml" | awk '/^version:/ {print $2; exit}')" ]]
+          git diff --quiet "$candidate_base" "$candidate_head" -- .github/workflows tool/build_tipa.sh tool/prepare_ios_follow.sh || exit 3
+          current=$(git ls-remote origin refs/heads/ios | awk '{print $1}')
+          [[ "$current" == "$candidate_base" ]]
+          [[ -z "$(git ls-remote origin "refs/tags/$tag")" ]]
+          git -c core.hooksPath=/dev/null push --atomic origin "$candidate_head:refs/heads/ios" "$candidate_head:refs/tags/$tag"
+          # Upload with a draft first; there is no partially visible public release.
+          gh release create "$tag" "$a/zcode-$version.ipa" "$a/zcode-$version.tipa" "$a/SHA256SUMS.txt" \
+            --verify-tag --draft --title "ZCode iOS $version" \
+            --notes '未签名 iOS 包。TIPA 供 TrollStore；IPA 需自行重签或在兼容环境安装。'
+          if [[ "$PUBLIC_RELEASE" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi

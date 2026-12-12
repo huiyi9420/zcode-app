@@ -168,6 +168,18 @@ class RelayClient {
   /// 全局模型列表等账号级数据据此刷新 (重连/切工作区会自动重载)。
   Stream<bool> get onRpcReadyChange => _rpcReadyController.stream;
 
+  /// 某个工作区的会话事件流订阅成功 — 即该工作区的 agent runtime 已在运行。
+  /// 发出的是 workspaceIdentity (没有 identity 时为 workspacePath)。
+  ///
+  /// sessions-index 订阅是 existing-only 的: 工作区还没打开过对话时 runtime
+  /// 没起来, 订阅会被拒 (「ZCode Agent runtime is not running」); 打开对话后
+  /// runtime 启动, 据此补订 (网页端监听 onAgentRuntimeRestarted 做同样的事)。
+  Stream<String> get onConversationSubscribed =>
+      _conversationSubscribedController.stream;
+  final _conversationSubscribedController =
+      StreamController<String>.broadcast();
+
+
   /// 等 RPC ready (同步检查 + stream 等待), 带超时。
   Future<void> waitRpcReady(Duration timeout) async {
     if (_rpcReady) return;
@@ -341,40 +353,24 @@ class RelayClient {
 
   /// 网络恢复回调 — 由 providers 的 connectivity 监听驱动。
   /// 清空退避阶梯并立即重连, 避免「网回来了还要等退避」的等待感。
+  /// 连接看似健在时走 revive 同款探活 (等 ack, 半开才重连)。
   Future<void> onNetworkRestored() async {
     if (_intentionallyClosed) return;
-    if (_socket != null && _socket!.readyState == WebSocket.open) {
-      // 连接看似健在: 可能只是抖动, 但也可能 TCP 已半开 → 探活
-      _log('info', 'onNetworkRestored(): 连接看似健在, 心跳探活');
-      try {
-        _sendRaw({
-          'type': 'pair_status_query',
-          'device_sid': config.deviceSid,
-          'client_ts': _ts(),
-        });
-      } catch (e) {
-        _log('warn', 'onNetworkRestored(): 探活发送失败, 强制重连: $e');
-        await _forceReconnect();
-      }
+    // 连接进行中不拆它 (connect 带超时, 挂不死)
+    if (_connectFuture != null) return;
+    if (_socket != null &&
+        _socket!.readyState == WebSocket.open &&
+        _state == RelayConnectionState.ready) {
+      if (_livenessProbe != null) return; // 已有探活在飞
+      _log('info', 'onNetworkRestored(): 连接看似健在, 探活确认');
+      final alive = await _probeLiveness();
+      if (alive || _intentionallyClosed) return;
+      _log('warn', 'onNetworkRestored(): 探活无响应, 判定半开 → 强制重连');
+      await _forceReconnect('网络恢复探活');
       return;
     }
     _log('info', 'onNetworkRestored(): 清空退避并立即重连');
-    await _forceReconnect();
-  }
-
-  Future<void> _forceReconnect() async {
-    _backoff.reset();
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    final old = _socket;
-    _socket = null;
-    unawaited(old?.close());
-    try {
-      await connect();
-    } catch (e) {
-      _log('warn', '网络恢复后重连失败, 交给退避: $e');
-      _scheduleReconnect();
-    }
+    await _forceReconnect('网络恢复');
   }
 
   Completer<void>? _authCompleter;
@@ -508,22 +504,7 @@ class RelayClient {
       );
     }
 
-    _backoff.reset();
-    _reconnectTimer?.cancel();
-    _heartbeatTimer?.cancel();
-    try {
-      await _socket?.close();
-    } catch (_) {}
-    _socket = null;
-    // 卡死的 _connectFuture 必须清掉, 否则 connect() 会复用它
-    _connectFuture = null;
-    try {
-      await connect();
-      // bridge 重开由 _doConnect 认证成功后的钩子触发
-    } catch (e) {
-      _log('warn', 'revive(): 重连失败: $e');
-      _scheduleReconnect();
-    }
+    await _forceReconnect('revive()');
   }
 
   /// 断开连接
@@ -532,6 +513,7 @@ class RelayClient {
     _log('info', 'Disconnecting');
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     await _socket?.close();
     _socket = null;
     for (final c in _pending.values) {
@@ -545,7 +527,10 @@ class RelayClient {
   // 消息处理
   // ================================================================
 
-  int _ts() => DateTime.now().millisecondsSinceEpoch;
+  /// Relay V2 外层时间戳: 上游 contract.ts 定义为 Unix 秒
+  /// (unixSeconds, 上限 253402300799; 毫秒值会超限被 zod 拒收)。
+  /// 注意 mobile-view-state 的 updatedAt 不走这里, 网页端发的是 Date.now() 毫秒。
+  int _ts() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   void _sendRaw(Map<String, dynamic> msg) {
     if (_socket == null) return;
@@ -564,7 +549,8 @@ class RelayClient {
       'viewState': {
         'activeWorkspaceKey': activeWorkspaceKey,
         if (activeTaskId != null) 'activeTaskId': activeTaskId,
-        'updatedAt': _ts(),
+        // 网页端同款: updatedAt 发 Date.now() 毫秒, 不是 Relay 外层的秒。
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
       },
       'deviceInfo': deviceInfo,
     });
@@ -734,7 +720,7 @@ class RelayClient {
       }
       return;
     }
-    _log('debug', '→ DATA [$zt] payload=${_trunc(payload)}');
+    _log('debug', '← DATA [$zt] payload=${_trunc(payload)}');
   }
 
   int _degradedCount = 0;
@@ -1142,9 +1128,59 @@ class RelayClient {
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
-      // TODO: 确定心跳格式 (可能不需要, WS 自带 keepalive)
+    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) async {
+      // pair_status_query 是网页端同款心跳: 30s 一次探活, 后台被系统
+      // 静默掐断的半开连接靠它发现, WS 自带的 keepalive 发现不了。
+      try {
+        if (_intentionallyClosed) return;
+        if (_state != RelayConnectionState.ready) return;
+        if (_socket == null || _socket!.readyState != WebSocket.open) {
+          return;
+        }
+        if (_livenessProbe != null) return; // 上一轮探活还没回, 不叠加
+        final lastFrame = _lastFrameAt;
+        if (lastFrame != null &&
+            DateTime.now().difference(lastFrame) <
+                const Duration(seconds: 45)) {
+          return; // 近期有帧 = 活着, 不探 (跟 revive 同一个 45s 口径)
+        }
+        final alive = await _probeLiveness();
+        if (!alive &&
+            !_intentionallyClosed &&
+            _state == RelayConnectionState.ready) {
+          _log('warn', '心跳探活无响应, 判定半开连接');
+          await _forceReconnect('心跳探活');
+        }
+      } catch (e) {
+        _log('warn', '心跳探活异常: $e');
+      }
     });
+  }
+
+  /// 强制重连: 关掉旧 socket、清掉卡死的 _connectFuture, 再 connect()。
+  /// 调用方负责记“为什么重连”的日志, 这里只记重连本身失败。
+  Future<void> _forceReconnect(String label) async {
+    _backoff.reset();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _heartbeatTimer?.cancel();
+    try {
+      await _socket?.close();
+    } catch (_) {}
+    _socket = null;
+    // 卡死的 _connectFuture 必须清掉, 否则 connect() 会复用它
+    _connectFuture = null;
+    try {
+      await connect();
+      // bridge 重开由 _doConnect 认证成功后的钩子触发
+    } catch (e) {
+      if (e is AccountAuthExpiredException || isFatalRelayFailure(e)) {
+        _onFatalAuthFailure(e);
+        return;
+      }
+      _log('warn', '$label: 重连失败: $e');
+      _scheduleReconnect();
+    }
   }
 
   void _scheduleReconnect() {
@@ -1170,6 +1206,10 @@ class RelayClient {
       try {
         await connect();
       } catch (e) {
+        if (e is AccountAuthExpiredException || isFatalRelayFailure(e)) {
+          _onFatalAuthFailure(e);
+          return;
+        }
         _log('warn', '重连尝试失败: $e');
       }
     });
@@ -1244,7 +1284,8 @@ class RelayClient {
   /// 全量, 每条带 workspacePath/hostId/projectId/pinned/archived)。
   /// 变更通知走 zcode-task.onDynamicWorkspaceEvent(workspace_task_list_changed)。
   ///
-  /// bridge 打开后 window-project 才存在; 旧桌面端回退 'project' channel。
+  /// bridge 打开后 window-project 才存在; host 不认这个 channel 时回退
+  /// 'project' channel, 并记住结果 — 见 [ReadTreeChannel]。
   Future<Map<String, dynamic>> projectReadTree({
     bool includeDeleted = true,
     bool includeDeletedTasks = true,
@@ -1255,20 +1296,33 @@ class RelayClient {
         'includeDeletedTasks': includeDeletedTasks,
       },
     ];
+    final first = _readTreeChannel.first;
     try {
-      final resp = await _rpcCall(
-        'window-project',
-        'readTree',
-        args,
-        timeout: const Duration(seconds: 10),
-      );
-      if (resp.body is Map) return Map<String, dynamic>.from(resp.body as Map);
-      return {'raw': resp.body};
+      final resp = await _readTreeOn(first, args);
+      _readTreeChannel.markWorking(first);
+      return resp;
     } on RpcException {
-      final resp = await _rpcCall('project', 'readTree', args);
-      if (resp.body is Map) return Map<String, dynamic>.from(resp.body as Map);
-      return {'raw': resp.body};
+      final second = _readTreeChannel.second;
+      final resp = await _readTreeOn(second, args);
+      _readTreeChannel.markWorking(second);
+      return resp;
     }
+  }
+
+  final _readTreeChannel = ReadTreeChannel();
+
+  Future<Map<String, dynamic>> _readTreeOn(
+    String channel,
+    List<Map<String, bool>> args,
+  ) async {
+    final resp = await _rpcCall(
+      channel,
+      'readTree',
+      args,
+      timeout: const Duration(seconds: 10),
+    );
+    if (resp.body is Map) return Map<String, dynamic>.from(resp.body as Map);
+    return {'raw': resp.body};
   }
 
   // ================================================================
@@ -1876,8 +1930,11 @@ class RelayClient {
     final future = _doV4Handshake();
     _v4HandshakeFuture = future;
     // 失败允许重试: 清除单飞记录
+    // (handler 须返回 Map: 否则握手失败时 catchError 产物会以 Null
+    // 完成并抛一枚多余的未处理异步 TypeError；返回值被丢弃，不改行为)
     future.catchError((_) {
       if (identical(_v4HandshakeFuture, future)) _v4HandshakeFuture = null;
+      return <String, dynamic>{};
     });
     return future;
   }
@@ -1957,6 +2014,9 @@ class RelayClient {
           '';
       _log('info', 'V4 subscribe: subscriptionId=$subscriptionId');
       _log('debug', 'V4 subscribe: subData=${_trunc(subData, 300)}');
+      if (!_conversationSubscribedController.isClosed) {
+        _conversationSubscribedController.add(workspaceIdentity ?? workspacePath);
+      }
       return controller.stream;
     } catch (e) {
       _v4FrameSubs.remove(id);
@@ -2144,11 +2204,18 @@ class RelayClient {
     return {'raw': resp.body};
   }
 
-  /// V4 获取文件变更
+  /// V4 获取文件变更 (某轮的变更文件清单 + diff patches)
+  ///
+  /// target = 该轮 turnHeader 行的 {rowId, entityId} (官方 UI 同款,
+  /// zcode-protocol-v4 transport schema 实证)。之前漏传 target,
+  /// 且 UI 侧从未调用 — 文件变更只能靠工具活动刮取, bash 改的文件
+  /// 刮不到, 点开是空的。
   Future<Map<String, dynamic>> conversationFileChangesV4({
     required String workspacePath,
     required String sessionId,
     String? workspaceIdentity,
+    required int targetRowId,
+    required String targetEntityId,
     required int baseRevision,
     required String baseLogEpoch,
   }) async {
@@ -2157,6 +2224,7 @@ class RelayClient {
         'workspacePath': workspacePath,
         if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
         'sessionId': sessionId,
+        'target': {'rowId': targetRowId, 'entityId': targetEntityId},
         'baseRevision': baseRevision,
         'baseLogEpoch': baseLogEpoch,
       },
@@ -3220,8 +3288,32 @@ class RelayClient {
     _sessionEventController.close();
     _errorController.close();
     _rpcReadyController.close();
+    _conversationSubscribedController.close();
     _workspaceListController.close();
   }
+}
+
+/// readTree 走哪个 RPC channel 的记忆 (供 [RelayClient.projectReadTree] 用)。
+///
+/// 先试 `window-project` (3.16 网页侧栏同源); host 上没有这个 channel 时不会
+/// 立刻报错, 而是等自己的 channel 超时 (2026-12-02 真机实测 1000ms:
+/// `Channel name 'window-project' timed out after 1000ms`) 才回错误帧。每次开桥
+/// 都白等这 1 秒不划算 — 哪个 channel 通就记住, 之后直接走它; 记住的那个
+/// 失效时 (如换了桌面端版本) 回退到另一个并改记新的。
+class ReadTreeChannel {
+  static const windowProject = 'window-project';
+  static const project = 'project';
+
+  String? _working;
+
+  /// 本次先试的 channel
+  String get first => _working ?? windowProject;
+
+  /// 先试的失败后换用的 channel
+  String get second => first == windowProject ? project : windowProject;
+
+  /// 记下 [channel] 可用
+  void markWorking(String channel) => _working = channel;
 }
 
 /// RPC 调用异常

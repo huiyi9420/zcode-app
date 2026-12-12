@@ -20,12 +20,18 @@ class GitSummary {
   final int ahead;
   final int behind;
 
+  /// git 二进制可用 / 工作区在仓库内 (服务端实测必返; null = 未知, 按可用处理)
+  final bool? isGitAvailable;
+  final bool? isRepository;
+
   const GitSummary({
     required this.branchName,
     required this.trackingBranchName,
     required this.headRefType,
     required this.ahead,
     required this.behind,
+    this.isGitAvailable,
+    this.isRepository,
   });
 
   bool get isDetached => headRefType != 'branch';
@@ -36,6 +42,8 @@ class GitSummary {
     headRefType: j['headRefType'] as String?,
     ahead: (j['ahead'] as num?)?.toInt() ?? 0,
     behind: (j['behind'] as num?)?.toInt() ?? 0,
+    isGitAvailable: j['isGitAvailable'] as bool?,
+    isRepository: j['isRepository'] as bool?,
   );
 }
 
@@ -329,6 +337,24 @@ class GitApi {
       // staged 为可选字段, 默认 (false) 不发送 (zod strict 不多传)。
       if (staged) 'staged': staged,
     });
+  }
+
+  /// 忽略路径过滤 (网页端文件树: readdir 后用它过滤 git 忽略项)。
+  /// 传入待查 paths (绝对), 返回被忽略的子集。响应形状未动态坐实,
+  /// 按 [裸数组 | {paths:[...]}] 双兼容解析 (与 getChanges 同策略)。
+  Future<List<String>> getIgnoredPaths(
+    String workspacePath,
+    List<String> paths,
+  ) async {
+    final b = await _rpc('getIgnoredPaths', {
+      'workspacePath': workspacePath,
+      'paths': paths,
+    });
+    final list = (b['paths'] ?? b['raw']) as List<dynamic>? ?? const [];
+    return [
+      for (final p in list)
+        p is Map ? (p['path'] as String? ?? '') : p as String,
+    ].where((p) => p.isNotEmpty).toList();
   }
 
   /// 返回 AI 生成的提交信息 (生成在桌面端执行, App 只收结果)。

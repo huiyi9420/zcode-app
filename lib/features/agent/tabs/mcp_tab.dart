@@ -6,12 +6,12 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../core/logging/app_logger.dart';
-import '../../../../providers/app_providers.dart';
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/widgets/app_section_header.dart';
-import '../../../../shared/widgets/app_tile_group.dart';
-import '../../../../shared/widgets/in_app_browser_screen.dart';
+import '../../../core/logging/app_logger.dart';
+import '../../../providers/app_providers.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/app_section_header.dart';
+import '../../../shared/widgets/app_tile_group.dart';
+import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../models/capability_models.dart';
 import '../providers/agent_caps_providers.dart';
 import '../widgets/caps_widgets.dart';
@@ -657,14 +657,14 @@ class _McpEditorState extends ConsumerState<_McpEditor> {
             const SizedBox(height: AppSpacing.md),
             CapsField(
               controller: _args,
-              label: '参数 (每行一个, 可选)',
+              label: '参数 (每行一个，可选)',
               maxLines: 3,
               mono: true,
             ),
             const SizedBox(height: AppSpacing.md),
             CapsField(
               controller: _env,
-              label: '环境变量 KEY=value (每行一个, 可选)',
+              label: '环境变量 KEY=value (每行一个，可选)',
               maxLines: 3,
               mono: true,
             ),
@@ -678,7 +678,7 @@ class _McpEditorState extends ConsumerState<_McpEditor> {
             const SizedBox(height: AppSpacing.md),
             CapsField(
               controller: _headers,
-              label: '请求头 KEY=value (每行一个, 可选)',
+              label: '请求头 KEY=value (每行一个，可选)',
               maxLines: 3,
               mono: true,
             ),

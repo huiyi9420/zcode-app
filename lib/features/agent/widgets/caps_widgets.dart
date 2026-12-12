@@ -4,8 +4,8 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../../shared/theme/app_design_tokens.dart';
-import '../../../../shared/widgets/app_empty_state.dart';
+import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/app_empty_state.dart';
 
 /// loading / error / 空态 / 内容 四态包装
 class CapsAsyncView<T> extends StatelessWidget {
@@ -282,6 +282,7 @@ Future<T?> capsSheet<T>(BuildContext context, {required Widget child}) {
     isScrollControlled: true,
     showDragHandle: true,
     constraints: BoxConstraints(
+      minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
       maxHeight: MediaQuery.of(context).size.height * 0.85,
     ),
     builder: (_) => SafeArea(top: false, child: child),

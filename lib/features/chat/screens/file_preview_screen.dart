@@ -7,6 +7,7 @@ import '../../../shared/theme/app_router.dart';
 import '../../../shared/widgets/ai_markdown.dart';
 import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../../../shared/widgets/mermaid_view.dart';
+import '../../../shared/widgets/code_highlight.dart';
 
 // ================================================================
 // 路径解析纯函数 (供单测 / message_bubble / plan_card 复用)
@@ -25,23 +26,36 @@ class FileLinkTarget {
 /// 行号后缀 `:42` (纯数字才算行号, 避免误伤普通冒号路径)
 final RegExp _lineSuffixRe = RegExp(r':(\d+)$');
 
+/// Windows 绝对路径: 盘符 `C:\...` / `C:/...` 或 UNC `\\host\share`
+final RegExp _winAbsRe = RegExp(r'^[A-Za-z]:[\\/]|^\\\\');
+
+/// 是否绝对路径 (POSIX `/` 开头或 Windows 盘符/UNC)。
+/// 之前只认 `/`, Windows 桌面端的 `C:\...` 被当相对路径拼上
+/// workspace, 且调用方与预览页各拼一次 → 路径三层嵌套打不开
+/// (真机截图实证)。
+bool _isAbsolutePath(String p) => p.startsWith('/') || _winAbsRe.hasMatch(p);
+
 /// 解析 markdown 链接 / 变更文件条目 → (绝对或相对)路径 + 可选行号。
 ///
-/// - `file://` URI → 去掉 scheme 得本地路径
-/// - `/` 开头绝对路径 → 原样; 尾缀 `:42` 解析为初始行号并剥离
-///   (仅处理 `/` 开头路径, 避免误伤 Windows 盘符场景)
-/// - 相对路径 → 与 [workspace] 拼接 (剥离开头 `./`); 无 workspace 时原样返回
+/// - `file://` URI → 去掉 scheme 得本地路径 (含 file:///C:/... 盘符形态)
+/// - 绝对路径 (POSIX/Windows) → 原样; 尾缀 `:42` 解析为初始行号并剥离
+/// - 相对路径 → 与 [workspace] 拼接 (剥离开头 `./`); 已带 workspace
+///   前缀时不重复拼 (幂等, 调用方与预览页都会解析一次)
 FileLinkTarget parseFileLinkTarget(String raw, {String? workspace}) {
   var p = raw.trim();
 
   // file:// URI → 去掉 scheme 得本地路径
   if (p.startsWith('file://')) {
     p = p.substring('file://'.length);
+    // file:///C:/... → /C:/... → C:/...
+    if (p.length >= 3 && p[0] == '/' && _winAbsRe.hasMatch(p.substring(1))) {
+      p = p.substring(1);
+    }
   }
 
-  // 尾缀 :42 → 行号 (仅 `/` 开头路径处理, 防 Windows 盘符误伤)
+  // 尾缀 :42 → 行号 (绝对路径才处理; 盘符冒号在开头, 不会被尾缀正则误伤)
   int? line;
-  if (p.startsWith('/')) {
+  if (_isAbsolutePath(p)) {
     final m = _lineSuffixRe.firstMatch(p);
     if (m != null) {
       line = int.tryParse(m.group(1)!);
@@ -51,12 +65,19 @@ FileLinkTarget parseFileLinkTarget(String raw, {String? workspace}) {
 
   // 相对路径 → 与 workspace 拼接
   final ws = (workspace ?? '').trim();
-  if (!p.startsWith('/') && ws.isNotEmpty) {
+  if (!_isAbsolutePath(p) && ws.isNotEmpty) {
     var rel = p;
-    while (rel.startsWith('./')) {
+    while (rel.startsWith('./') || rel.startsWith('.\\')) {
       rel = rel.substring(2);
     }
-    p = ws.endsWith('/') ? '$ws$rel' : '$ws/$rel';
+    // 幂等: 已经拼过 workspace 前缀 (分隔符两种写法都认) 不再拼
+    final normP = p.replaceAll('\\', '/');
+    final normWs = ws.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    if (normP != normWs && !normP.startsWith('$normWs/')) {
+      final sep = ws.contains('\\') && !ws.contains('/') ? '\\' : '/';
+      final relNorm = sep == '\\' ? rel.replaceAll('/', '\\') : rel;
+      p = ws.endsWith(sep) ? '$ws$relNorm' : '$ws$sep$relNorm';
+    }
   }
 
   return FileLinkTarget(path: p, line: line);
@@ -116,7 +137,10 @@ List<MdSegment> splitMarkdownSegments(String text) {
   final segs = <MdSegment>[];
   final textParts = <String>[];
   // CRLF/CR → LF 归一 (见 doc: Windows 换行文件 mermaid 块须正常闭合)
-  final lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  final lines = text
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .split('\n');
 
   void flushText() {
     if (textParts.isEmpty) return;
@@ -205,39 +229,46 @@ class FilePreviewScreen extends ConsumerStatefulWidget {
 class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   /// 超过 256K 字符只显示前 256K 字符 (按 String.length 字符数截断,
   /// 与字节数不完全等价 — 中文 1 字符 3 字节, 实际截断量更大)
-  static const int _maxChars = 256 * 1024;
+  static const int _maxBytes = 256 * 1024;
+  bool get _isMarkdown {
+    final path = _target.path.toLowerCase();
+    return path.endsWith('.md') || path.endsWith('.markdown');
+  }
 
-  /// 行号跳转估算: 20px/行 (mono 13px × height 1.5 ≈ 19.5, 取整)
-  static const double _lineHeightPx = 20;
+  /// 超过此长度不做语法高亮 (highlight 分词 + 巨量 TextSpan 会卡帧),
+  /// 回退纯等宽文本; readTextFile 首读上限即 [_maxBytes]。
+  static const int _highlightMaxBytes = 96 * 1024;
 
   late Future<String> _future = _load();
   final ScrollController _scroll = ScrollController();
+
+  /// 服务端截断标志 (readTextFile 响应 truncated:true = 文件超 [_maxBytes],
+  /// 网页 bundle vIn 同语义; 内容端续读走 file/readFileRange, App 暂只提示)。
+  bool _truncatedByServer = false;
 
   /// 解析后的目标路径
   FileLinkTarget get _target =>
       parseFileLinkTarget(widget.path, workspace: widget.workspace);
 
-  /// .md / .markdown → markdown 分段渲染 (mermaid 图 + AiMarkdown)
-  bool get _isMarkdown {
-    final lower = _target.path.toLowerCase();
-    return lower.endsWith('.md') || lower.endsWith('.markdown');
-  }
-
-  /// 经 relay RPC 读远端文件全文 (契约: channel 'file' / readTextFile)
+  /// 经 relay RPC 读远端文件 (契约: channel 'file' / readTextFile, 首读
+  /// 256KB 分页 — 对齐网页 wire {path, offset:0, length:256*1024})
   Future<String> _load() async {
+    _truncatedByServer = false;
     final client = ref.read(relayClientProvider);
     if (client == null) {
-      throw Exception('未连接桌面端, 无法读取文件');
+      throw Exception('未连接桌面端，无法读取文件');
     }
     final resp = await client.rpcCall('file', 'readTextFile', [
-      {'path': _target.path},
+      {'path': _target.path, 'offset': 0, 'length': _maxBytes},
     ]);
     if (!resp.isOk) {
       throw Exception(resp.errorMessage ?? '未知错误');
     }
     final body = resp.body;
     if (body is Map && body['content'] is String) {
-      return body['content'] as String;
+      if (body['truncated'] == true) _truncatedByServer = true;
+      _content = body['content'] as String;
+      return _content!;
     }
     throw Exception('响应格式异常');
   }
@@ -246,14 +277,18 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
     setState(() => _future = _load());
   }
 
-  /// 按初始行号跳转 (20px/行 估算, 简单实现)
+  /// 按初始行号跳转: 高亮视图无固定行高, 用比例估算 (line/总行数)
   void _jumpToLine() {
     final line = widget.line;
     if (line == null || line <= 1 || !_scroll.hasClients) return;
     final max = _scroll.position.maxScrollExtent;
-    final offset = (line - 1) * _lineHeightPx;
-    _scroll.jumpTo(offset > max ? max : offset);
+    final total = (_content?.split('\n').length ?? 0);
+    if (total <= 0 || max <= 0) return;
+    final offset = (line - 1) / total * max;
+    _scroll.jumpTo(offset.clamp(0.0, max));
   }
+
+  String? _content;
 
   @override
   void dispose() {
@@ -264,7 +299,9 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final name = _target.path.isEmpty ? '(未指定路径)' : _target.path.split('/').last;
+    final name = _target.path.isEmpty
+        ? '(未指定路径)'
+        : _target.path.split('/').last;
 
     return Scaffold(
       appBar: AppBar(
@@ -301,36 +338,65 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
     );
   }
 
-  /// 正文: md/markdown 走分段渲染, 其余保持行号 + 等宽文本视图
+  /// 正文: 语法高亮 (扩展名映射语言) + 横向滚动; 超长回退纯文本。
   Widget _contentView(ThemeData theme, String content) {
     if (_isMarkdown) return _markdownView(theme, content);
     var text = content;
-    var truncated = false;
-    if (text.length > _maxChars) {
-      text = text.substring(0, _maxChars);
+    var truncated = _truncatedByServer;
+    if (text.length > _maxBytes) {
+      text = text.substring(0, _maxBytes);
       truncated = true;
-    }
-    final buf = StringBuffer();
-    final lines = text.split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      buf.writeln('${(i + 1).toString().padLeft(4)}  ${lines[i]}');
     }
     // 内容落地后跳初始行 (每帧调度幂等, 无副作用)
     WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToLine());
 
+    final isDark = theme.brightness == Brightness.dark;
+    final lang = text.length <= _highlightMaxBytes
+        ? codeLangOf(_target.path)
+        : null;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (truncated) _truncatedBanner(),
-        Expanded(
-          child: SingleChildScrollView(
-            controller: _scroll,
-            padding: const EdgeInsets.all(AppSpacing.md),
-            child: SelectableText(
-              buf.toString(),
-              style: AppText.mono(context, size: AppTextSizes.mono),
+        if (truncated)
+          Container(
+            width: double.infinity,
+            color: AppColors.warningContainer,
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSpacing.md,
+              vertical: AppSpacing.sm,
+            ),
+            child: const Text(
+              '文件过大，仅显示前 256KB',
+              style: TextStyle(
+                fontSize: AppTextSizes.caption,
+                color: AppColors.warning,
+              ),
             ),
           ),
+        Expanded(
+          child: lang != null
+              ? SingleChildScrollView(
+                  controller: _scroll,
+                  padding: const EdgeInsets.all(AppSpacing.md),
+                  // 内层横向: 长行不折行, 对齐聊天气泡代码块交互
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: CodeHighlightView(
+                      code: text,
+                      language: lang,
+                      isDark: isDark,
+                    ),
+                  ),
+                )
+              : SingleChildScrollView(
+                  controller: _scroll,
+                  padding: const EdgeInsets.all(AppSpacing.md),
+                  child: SelectableText(
+                    text,
+                    style: AppText.mono(context, size: AppTextSizes.mono),
+                  ),
+                ),
         ),
       ],
     );
@@ -341,8 +407,8 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   Widget _markdownView(ThemeData theme, String content) {
     var text = content;
     var truncated = false;
-    if (text.length > _maxChars) {
-      text = text.substring(0, _maxChars);
+    if (text.length > _maxBytes) {
+      text = text.substring(0, _maxBytes);
       truncated = true;
     }
     final segments = splitMarkdownSegments(text);
@@ -387,9 +453,9 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   Future<void> _onMarkdownLink(String url, String title) async {
     final result = await openLinkInApp(context, url);
     if (result == LinkOpenResult.notLink && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('暂不支持该链接类型')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('暂不支持该链接类型')));
     }
   }
 
@@ -480,4 +546,75 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
       ),
     );
   }
+}
+
+/// 扩展名/文件名 → highlight 语言 id; 未知返回 null (回退纯文本,
+/// CodeHighlightView 内部亦会二次校验注册表)。
+String? codeLangOf(String path) {
+  final name = path.split('/').last.toLowerCase();
+  const byName = {
+    'dockerfile': 'dockerfile',
+    'makefile': 'makefile',
+    '.gitignore': 'bash',
+    '.zshrc': 'bash',
+    '.bashrc': 'bash',
+    'pubspec.yaml': 'yaml',
+    'analysis_options.yaml': 'yaml',
+  };
+  if (byName.containsKey(name)) return byName[name];
+  final ext = name.contains('.') ? name.split('.').last : '';
+  const byExt = {
+    'dart': 'dart',
+    'py': 'python',
+    'js': 'javascript',
+    'mjs': 'javascript',
+    'cjs': 'javascript',
+    'jsx': 'javascript',
+    'ts': 'typescript',
+    'tsx': 'typescript',
+    'java': 'java',
+    'kt': 'kotlin',
+    'kts': 'kotlin',
+    'go': 'go',
+    'rs': 'rust',
+    'c': 'c',
+    'h': 'c',
+    'cpp': 'cpp',
+    'cc': 'cpp',
+    'cxx': 'cpp',
+    'hpp': 'cpp',
+    'cs': 'csharp',
+    'swift': 'swift',
+    'rb': 'ruby',
+    'php': 'php',
+    'json': 'json',
+    'yaml': 'yaml',
+    'yml': 'yaml',
+    'toml': 'ini',
+    'ini': 'ini',
+    'cfg': 'ini',
+    'conf': 'ini',
+    'xml': 'xml',
+    'html': 'xml',
+    'htm': 'xml',
+    'vue': 'xml',
+    'svg': 'xml',
+    'css': 'css',
+    'scss': 'scss',
+    'md': 'markdown',
+    'sql': 'sql',
+    'sh': 'bash',
+    'bash': 'bash',
+    'zsh': 'bash',
+    'gradle': 'groovy',
+    'lua': 'lua',
+    'pl': 'perl',
+    'proto': 'protobuf',
+    'cmake': 'cmake',
+    'diff': 'diff',
+    'patch': 'diff',
+    'log': 'plaintext',
+    'txt': 'plaintext',
+  };
+  return byExt[ext];
 }

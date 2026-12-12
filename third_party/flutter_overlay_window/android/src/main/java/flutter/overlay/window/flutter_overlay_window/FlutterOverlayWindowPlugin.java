@@ -119,6 +119,14 @@ public class FlutterOverlayWindowPlugin implements
             int x = call.argument("x");
             int y = call.argument("y");
             result.success(OverlayService.moveOverlay(x, y));
+        } else if (call.method.equals("moveOverlayAnimated")) {
+            // ZCode 补丁: 动画 move (仅位置不 resize) — v6 胶囊归位动画用。
+            // 原生侧 ValueAnimator 逐帧插值 LayoutParams x/y, 无 surface 重分配。
+            int x = call.argument("x");
+            int y = call.argument("y");
+            Number durationMs = call.argument("durationMs");
+            result.success(OverlayService.moveOverlayAnimated(x, y,
+                    durationMs == null ? 200L : durationMs.longValue()));
         } else if (call.method.equals("resizeOverlay")) {
             // ZCode 补丁: 主引擎 resizeOverlay 转发 (原版只挂在悬浮窗引擎的
             // flutterChannel 上, 主引擎调用 notImplemented → resize 无声失败)
@@ -126,6 +134,14 @@ public class FlutterOverlayWindowPlugin implements
             int height = call.argument("height");
             boolean enableDrag = Boolean.TRUE.equals(call.argument("enableDrag"));
             result.success(OverlayService.resizeOverlay(width, height, enableDrag));
+        } else if (call.method.equals("resizeMoveOverlay")) {
+            // ZCode 补丁: 原子 resize+move (一次 updateViewLayout, 无中间态
+            // 上屏 — v6.5.2 收拢裁剪防 "胶囊左抽一下")
+            int width = call.argument("width");
+            int height = call.argument("height");
+            int x = call.argument("x");
+            int y = call.argument("y");
+            result.success(OverlayService.resizeMoveOverlay(width, height, x, y));
         } else if (call.method.equals("getOverlayPosition")) {
             result.success(OverlayService.getCurrentPosition());
         } else if (call.method.equals("closeOverlay")) {

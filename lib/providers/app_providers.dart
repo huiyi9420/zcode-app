@@ -1,15 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart' as connectivity_plus;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logger/logger.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/logging/app_logger.dart';
 import '../core/network/zcode_api_client.dart';
-import '../core/notifications/notification_service.dart';
 import '../core/network/zcode_account_api.dart';
+import '../core/notifications/notification_service.dart';
 import '../core/relay/relay_client.dart';
 import '../core/relay/relay_protocol.dart';
 import '../core/services/device_info_service.dart';
@@ -62,18 +64,27 @@ final networkInfoProvider =
         } else if (wasOffline) {
           wasOffline = false;
           logger.i('[Network] 网络已恢复: $results');
-          // 网络恢复 → 清退避并立即重连 (此前被动等退避阶梯, 用户体感「等半天」)
-          unawaited(ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value());
+          // 网络恢复 → 清退避并立即重连 (否则要等完整退避阶梯, 体感「等半天」)
+          unawaited(
+            ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value(),
+          );
         }
-        // 在线状态下接口切换 (wifi↔蜂窝) 也探活一次, 半开连接不等 30s 心跳
+        // 在线状态下接口切换 (wifi↔蜂窝) 也探活一次, 半开连接不必等心跳超时
         final prev = lastResults;
-        if (!offline && prev != null && prev != results) {
+        final sameResults =
+            prev != null &&
+            prev.length == results.length &&
+            prev.toSet().containsAll(results);
+        if (!offline && prev != null && !sameResults) {
           final hadOnline = prev.any(
             (r) => r != connectivity_plus.ConnectivityResult.none,
           );
           if (hadOnline) {
-            logger.i('[Network] 接口切换: $lastResults → $results');
-            unawaited(ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value());
+            logger.i('[Network] 接口切换: $prev → $results');
+            unawaited(
+              ref.read(relayClientProvider)?.onNetworkRestored() ??
+                  Future.value(),
+            );
           }
         }
         lastResults = results;
@@ -208,7 +219,8 @@ final relayClientProvider = Provider<RelayClient?>((ref) {
       if (session == null || !session.isValid) return null;
 
       final logger = ref.read(loggerProvider);
-      // 账号链路 (桌面端 3.16+/4.x): ws2 + JWT 换短时票
+
+      // 账号链路 (桌面端 3.16+): ws2 + JWT 换短时票
       final config = RelayConfig.forAccount(
         deviceSid: session.deviceSid,
         mid: session.mid,
@@ -217,7 +229,9 @@ final relayClientProvider = Provider<RelayClient?>((ref) {
         jwtProvider: () async =>
             (await ref.read(secureStorageProvider).getAccount())?.jwt,
         terminalTokenFetcher: (jwt) async =>
-            (await ZcodeAccountApi().issueTerminalToken(jwtOverride: jwt)).token,
+            (await ZcodeAccountApi().issueTerminalToken(
+              jwtOverride: jwt,
+            )).token,
       );
 
       final client = RelayClient(
@@ -320,19 +334,38 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
     _pushSub = client?.onWorkspaceListUpdated.listen(_onPushUpdate);
     // bridge 重开 (重连/切工作区) 后全局任务库重拉 (window-project 随 bridge 重建)
     _readySub = client?.onRpcReadyChange.listen((ready) {
-      if (ready) unawaited(_refreshTreeTasks());
+      if (ready) unawaited(loadTree());
     });
   }
 
   StreamSubscription<bool>? _readySub;
+
+  /// bootstrap / workspace-list 推送给出的全部活跃工作区 (含草稿对话工作区);
+  /// [state] 里只放项目工作区
+  List<Workspace> _activeWorkspaces = const [];
+
+  /// 开桥用的活跃工作区: 项目工作区优先, 桌面端只开着草稿对话时用草稿的
+  /// (全局项目树是 RPC, 得先有桥才读得到项目列表)
+  Workspace? get bridgeHost => Workspace.bridgeHostOf(_activeWorkspaces);
+
+  /// 进行中的全局项目树拉取 (并发调用共用同一次)
+  Future<void>? _treeInFlight;
+
+  /// 等桥就绪后拉全局项目树 (见 [_refreshTreeTasks]); 同一时刻只拉一次
+  Future<void> loadTree({bool notify = false}) {
+    return _treeInFlight ??= _refreshTreeTasks(
+      notify: notify,
+    ).whenComplete(() => _treeInFlight = null);
+  }
 
   /// 解析推送 payload 并更新 state; 任务列表改由全局任务库刷新
   /// (3.16 起 workspace-list 推送不再含 tasks)
   void _onPushUpdate(Map<String, dynamic> payload) {
     if (payload['result'] is! Map) return;
     try {
+      _activeWorkspaces = Workspace.parseActiveList(payload);
       final workspaces = Workspace.parseList(payload);
-      unawaited(_refreshTreeTasks(notify: true));
+      unawaited(loadTree(notify: true));
       state = AsyncValue.data(workspaces);
       appLog.d('[Workspace] 推送更新: ${workspaces.length} 工作区');
     } catch (e) {
@@ -402,13 +435,15 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
     state = const AsyncValue.loading();
     try {
       final resp = await _repo!.bootstrap();
+      appLog.d('[Workspace] bootstrap 原始响应: ${briefJson(resp['result'])}');
+      _activeWorkspaces = Workspace.parseActiveList(resp);
       final workspaces = Workspace.parseList(resp);
       // 先出工作区列表 (启动不被任务库阻塞); 任务库后台拉取 —
       // readTree 需 bridge, 启动阶段 bridge 未开, 进聊天页 rpcReady 后
       // 由 _readySub 自动补拉
       state = AsyncValue.data(workspaces);
       appLog.i('[Workspace] bootstrap 完成: ${workspaces.length} 个工作区');
-      unawaited(_refreshTreeTasks());
+      unawaited(loadTree());
     } catch (e, st) {
       appLog.e('[Workspace] bootstrap 加载失败', e, st);
       state = AsyncValue.error(e, st);
@@ -419,9 +454,10 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
     if (_repo == null) return;
     try {
       final resp = await _repo!.refresh();
+      _activeWorkspaces = Workspace.parseActiveList(resp);
       final workspaces = Workspace.parseList(resp);
       state = AsyncValue.data(workspaces);
-      unawaited(_refreshTreeTasks());
+      unawaited(loadTree());
       appLog.d(
         '[Workspace] 列表刷新完成: ${workspaces.length} 个工作区, ${_ref.read(allTasksProvider).length} 个任务',
       );
@@ -437,6 +473,17 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
     _readySub?.cancel();
     super.dispose();
   }
+}
+
+/// 诊断用: 截断的 JSON 摘要 (bootstrap / workspace-list 等原始响应入日志)
+String briefJson(Object? value, [int max = 1500]) {
+  String text;
+  try {
+    text = jsonEncode(value);
+  } catch (_) {
+    text = '$value';
+  }
+  return text.length > max ? '${text.substring(0, max)}…' : text;
 }
 
 // ================================================================
@@ -482,64 +529,86 @@ final sessionsIndexSyncProvider = Provider<void>((ref) {
   var disposed = false;
   var subscribing = false;
   StreamSubscription<bool>? readySub;
+  StreamSubscription<String>? runtimeSub;
   StreamSubscription<Map<String, dynamic>>? frameSub;
   String? indexSubscriptionId;
 
+  /// 订阅一次 (不防重入; 失败抛出, 由 [subscribe] 决定是否重试)
+  Future<void> subscribeOnce() async {
+    await client.waitRpcReady(const Duration(seconds: 30));
+    if (disposed) return;
+    // V4 命令前必须先握手 (ChatNotifier 也会做, 这里幂等兜底)
+    await client.v4Handshake();
+    if (disposed) return;
+    await frameSub?.cancel();
+    // 旧订阅显式退订, 避免服务端订阅堆积 (bridge 重开才会自然清理)
+    final oldSub = indexSubscriptionId;
+    if (oldSub != null) {
+      indexSubscriptionId = null;
+      unawaited(
+        client.unsubscribeSessionsIndexV4(subscriptionId: oldSub).catchError((
+          Object e,
+        ) {
+          appLog.d('[SessionsIndex] 旧订阅退订失败 (可忽略): $e');
+        }),
+      );
+    }
+    final (:subscriptionId, :stream) = await client.subscribeSessionsIndexV4(
+      workspacePath: ws.workspacePath,
+      workspaceIdentity: ws.workspaceIdentity,
+    );
+    if (disposed) {
+      unawaited(
+        client
+            .unsubscribeSessionsIndexV4(subscriptionId: subscriptionId)
+            .catchError((_) {}),
+      );
+      return;
+    }
+    indexSubscriptionId = subscriptionId;
+    frameSub = stream.listen(
+      (frame) => _applySessionsIndexFrame(ref, ws, frame),
+      onError: (Object e) => appLog.w('[SessionsIndex] 帧流错误: $e'),
+    );
+    appLog.d('[SessionsIndex] 已订阅: ${ws.name} ($subscriptionId)');
+    // 上报设备信息 (桌面端识别连接的手机); 工作区切换/重连都会走到这里
+    try {
+      client.sendMobileViewState(
+        activeWorkspaceKey: ws.workspaceIdentity,
+        deviceInfo: await DeviceInfoService.build(),
+      );
+    } catch (e) {
+      appLog.d('[SessionsIndex] 设备信息上报失败 (可忽略): $e');
+    }
+  }
+
+  /// 订阅 (同一时刻只跑一个); 瞬时失败 2s 后重试一次。
+  ///
+  /// 「runtime is not running」不算故障: 这个工作区还没打开过对话, agent runtime
+  /// 没起来, 而 sessions-index 订阅是 existing-only 的 (与网页端一致, 不为了
+  /// 订阅列表去拉起 runtime)。打开对话后 runtime 启动,
+  /// [RelayClient.onConversationSubscribed] 会触发补订。
   Future<void> subscribe() async {
     if (disposed || subscribing) return;
     subscribing = true;
     try {
-      await client.waitRpcReady(const Duration(seconds: 30));
-      if (disposed) return;
-      // V4 命令前必须先握手 (ChatNotifier 也会做, 这里幂等兜底)
-      await client.v4Handshake();
-      if (disposed) return;
-      await frameSub?.cancel();
-      // 旧订阅显式退订, 避免服务端订阅堆积 (bridge 重开才会自然清理)
-      final oldSub = indexSubscriptionId;
-      if (oldSub != null) {
-        indexSubscriptionId = null;
-        unawaited(
-          client.unsubscribeSessionsIndexV4(subscriptionId: oldSub).catchError((
-            Object e,
-          ) {
-            appLog.d('[SessionsIndex] 旧订阅退订失败 (可忽略): $e');
-          }),
-        );
-      }
-      final (:subscriptionId, :stream) = await client.subscribeSessionsIndexV4(
-        workspacePath: ws.workspacePath,
-        workspaceIdentity: ws.workspaceIdentity,
-      );
-      if (disposed) {
-        unawaited(
-          client
-              .unsubscribeSessionsIndexV4(subscriptionId: subscriptionId)
-              .catchError((_) {}),
-        );
-        return;
-      }
-      indexSubscriptionId = subscriptionId;
-      frameSub = stream.listen(
-        (frame) => _applySessionsIndexFrame(ref, ws, frame),
-        onError: (Object e) => appLog.w('[SessionsIndex] 帧流错误: $e'),
-      );
-      appLog.d('[SessionsIndex] 已订阅: ${ws.name} ($subscriptionId)');
-      // 上报设备信息 (桌面端识别连接的手机); 工作区切换/重连都会走到这里
-      try {
-        client.sendMobileViewState(
-          activeWorkspaceKey: ws.workspaceIdentity,
-          deviceInfo: await DeviceInfoService.build(),
-        );
-      } catch (e) {
-        appLog.d('[SessionsIndex] 设备信息上报失败 (可忽略): $e');
-      }
-    } catch (e) {
-      appLog.w('[SessionsIndex] 订阅失败: $e');
-      // 握手竞态等瞬时失败: 2s 后重试一次
-      if (!disposed) {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (!disposed) await subscribe();
+      for (var attempt = 1; ; attempt++) {
+        try {
+          await subscribeOnce();
+          return;
+        } catch (e) {
+          if ('$e'.contains('runtime is not running')) {
+            appLog.d('[SessionsIndex] agent runtime 未运行, 打开对话后再订阅: ${ws.name}');
+            return;
+          }
+          if (attempt >= 2) {
+            appLog.w('[SessionsIndex] 订阅失败: $e');
+            return;
+          }
+          appLog.d('[SessionsIndex] 订阅失败, 2s 后重试: $e');
+          await Future<void>.delayed(const Duration(seconds: 2));
+          if (disposed) return;
+        }
       }
     } finally {
       subscribing = false;
@@ -550,11 +619,21 @@ final sessionsIndexSyncProvider = Provider<void>((ref) {
   readySub = client.onRpcReadyChange.listen((ready) {
     if (ready) subscribe();
   });
+  // 这个工作区的会话订阅成功 = runtime 已运行 → 补上之前因 runtime 未运行
+  // 而没订成的 sessions-index (已有订阅时不重复订)
+  runtimeSub = client.onConversationSubscribed.listen((workspaceKey) {
+    if (disposed || indexSubscriptionId != null || subscribing) return;
+    final mine = ws.workspaceIdentity.isNotEmpty
+        ? ws.workspaceIdentity
+        : ws.workspacePath;
+    if (workspaceKey == mine) subscribe();
+  });
   unawaited(subscribe());
 
   ref.onDispose(() {
     disposed = true;
     readySub?.cancel();
+    runtimeSub?.cancel();
     frameSub?.cancel();
     final sid = indexSubscriptionId;
     if (sid != null) {
@@ -963,9 +1042,11 @@ class GlmCredentialNotifier extends StateNotifier<GlmCredential?> {
 
 /// GLM 余量查询状态。无凭据且无会话时不自动查询 (state 保持 null, 不显示 loading)。
 ///
-/// 查询优先级: 会话 RPC (SessionUsageService, 无需 API key, 数据含套餐名/到期)
-/// → API key 直调 (GlmQuotaService, 行为不变)。会话变化时 relayClientProvider
-/// 重建会触发本 provider 重建重查。
+/// 来源三层规则 (手动 > 自动 > 失败回落)，见 [GlmQuotaNotifier.load]：
+/// - 手动：SharedPreferences 'glm_quota_source'（'remote' / 'api'），用户切过后一直生效；
+/// - 自动：无手动选择时，有有效 API key → API key 直调，否则会话 RPC（远程 API）；
+/// - 回落：生效来源查不到数据/抛异常时自动改查另一方，两方都失败才置 error/null。
+/// 会话变化时 relayClientProvider 重建会触发本 provider 重建重查。
 final glmQuotaProvider =
     StateNotifierProvider<GlmQuotaNotifier, AsyncValue<GlmQuota?>>((ref) {
       final cred = ref.watch(glmCredentialProvider);
@@ -977,10 +1058,18 @@ final glmQuotaProvider =
       );
     });
 
+/// 用量来源手动偏好 (SharedPreferences 持久化)。
+/// 'remote' = 会话 RPC（远程 API），'api' = API key 直调；无此 key = 自动。
+const _glmQuotaSourcePrefKey = 'glm_quota_source';
+
 class GlmQuotaNotifier extends StateNotifier<AsyncValue<GlmQuota?>> {
   final GlmCredential? _cred;
   final GlmQuotaService _service;
   final RelayClient? _relayClient;
+
+  /// 最近一次 load() 解析出的生效来源（'remote' / 'api'），供 UI 显示。
+  /// load() 未跑过时由 [effectiveSource] 按自动规则现算。
+  String? _effectiveSource;
 
   GlmQuotaNotifier(this._cred, this._service, this._relayClient)
     : super(const AsyncValue.data(null)) {
@@ -988,6 +1077,31 @@ class GlmQuotaNotifier extends StateNotifier<AsyncValue<GlmQuota?>> {
     if ((_cred != null && _cred.isValid) || _relayClient != null) {
       Future.microtask(load);
     }
+  }
+
+  /// 会话 RPC（远程 API）是否可用：relay 已连接。
+  bool get relayAvailable => _relayClient != null;
+
+  /// API key 直调是否可用：凭据有效。
+  bool get apiKeyAvailable => _cred != null && _cred.isValid;
+
+  /// 当前生效来源（'remote' / 'api'）。load() 未跑过时按自动规则现算。
+  String get effectiveSource =>
+      _effectiveSource ?? (apiKeyAvailable ? 'api' : 'remote');
+
+  /// 手动设置来源并持久化，随后按新来源重查。
+  /// source: 'remote'（远程 API）/ 'api'（API key 直调）/ null（恢复自动）。
+  Future<void> setManualSource(String? source) async {
+    // 持久化失败也不阻断本次切换：仅影响下次启动的默认来源。
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (source == null) {
+        await prefs.remove(_glmQuotaSourcePrefKey);
+      } else {
+        await prefs.setString(_glmQuotaSourcePrefKey, source);
+      }
+    } catch (_) {}
+    await load();
   }
 
   Future<void> load() async {
@@ -1001,38 +1115,78 @@ class GlmQuotaNotifier extends StateNotifier<AsyncValue<GlmQuota?>> {
     }
     state = const AsyncValue.loading();
 
-    // 1. 会话 RPC 优先 (不主动开桥, RPC 未就绪/失败 → null 走兜底)
-    if (relay != null) {
-      try {
-        final sessionQuota = await SessionUsageService(relay).fetch();
-        if (sessionQuota != null) {
-          state = AsyncValue.data(sessionQuota);
-          appLog.d('[GLM] 会话 RPC 配额查询成功: ${sessionQuota.tiers.length} 个 tier');
-          return;
+    // 手动偏好优先；无手动选择时自动规则：有有效 API key → 直调，否则远程 API。
+    // 非法偏好值按自动处理；偏好读不到时也按自动处理。
+    String? manual;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      manual = prefs.getString(_glmQuotaSourcePrefKey);
+    } catch (_) {
+      manual = null;
+    }
+    final resolved = (manual == 'remote' || manual == 'api')
+        ? manual!
+        : (credValid ? 'api' : 'remote');
+    _effectiveSource = resolved;
+
+    // 尝试顺序：生效来源优先，另一方作回退；不可用的来源直接跳过。
+    final attempts = <String>[
+      resolved,
+      resolved == 'remote' ? 'api' : 'remote',
+    ];
+    GlmQuota? apiFailure;
+    Object? apiError;
+    StackTrace? apiErrorSt;
+
+    for (final attempt in attempts) {
+      if (attempt == 'remote') {
+        // 会话 RPC（不主动开桥，RPC 未就绪/失败 → null 走回退）
+        if (relay == null) continue;
+        try {
+          final sessionQuota = await SessionUsageService(relay).fetch();
+          if (sessionQuota != null) {
+            // 会话路径已标记 source 'session'；缺失时补标，保证 UI 来源真实。
+            state = AsyncValue.data(
+              sessionQuota.source == null
+                  ? sessionQuota.copyWith(source: 'session')
+                  : sessionQuota,
+            );
+            appLog.d('[GLM] 会话 RPC 配额查询成功: ${sessionQuota.tiers.length} 个 tier');
+            return;
+          }
+          appLog.d('[GLM] 会话 RPC 不可用, 回退另一来源');
+        } catch (e, st) {
+          appLog.e('[GLM] 会话 RPC 查询异常, 回退另一来源', e, st);
         }
-        appLog.d('[GLM] 会话 RPC 不可用, 回退 API key 直调');
-      } catch (e, st) {
-        appLog.e('[GLM] 会话 RPC 查询异常, 回退 API key 直调', e, st);
+      } else {
+        // API key 直调
+        if (!credValid) continue;
+        try {
+          final quota = await _service.fetch(cred);
+          if (quota.success) {
+            // 成功结果标记来源 (service 本身不感知来源, 保持直调行为不变)
+            state = AsyncValue.data(quota.copyWith(source: 'api'));
+            appLog.d('[GLM] 配额查询成功: ${quota.tiers.length} 个 tier');
+            return;
+          }
+          // success=false 也算本来源失败，留给回退；两方都失败时再展示它。
+          apiFailure ??= quota;
+          appLog.w('[GLM] 配额查询返回失败: ${quota.error}');
+        } catch (e, st) {
+          apiError ??= e;
+          apiErrorSt ??= st;
+          appLog.e('[GLM] 配额查询异常', e, st);
+        }
       }
     }
 
-    // 2. 回退 API key 直调 (行为不变)
-    if (!credValid) {
+    // 两方都失败：按原有方式展示（API 失败对象优先，其次异常，最后空态）。
+    if (apiFailure != null) {
+      state = AsyncValue.data(apiFailure);
+    } else if (apiError != null) {
+      state = AsyncValue.error(apiError, apiErrorSt ?? StackTrace.empty);
+    } else {
       state = const AsyncValue.data(null);
-      return;
-    }
-    try {
-      final quota = await _service.fetch(cred);
-      // 成功结果标记来源 (service 本身不感知来源, 保持直调行为不变)
-      state = AsyncValue.data(quota.success ? quota.copyWith(source: 'api') : quota);
-      if (quota.success) {
-        appLog.d('[GLM] 配额查询成功: ${quota.tiers.length} 个 tier');
-      } else {
-        appLog.w('[GLM] 配额查询返回失败: ${quota.error}');
-      }
-    } catch (e, st) {
-      appLog.e('[GLM] 配额查询异常', e, st);
-      state = AsyncValue.error(e, st);
     }
   }
 
