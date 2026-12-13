@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check for an unfinished iOS release
-        if: vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
+        if: github.event_name == 'schedule' && vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -114,7 +114,7 @@ jobs:
 
   publish:
     needs: candidate
-    if: needs.candidate.outputs.ready == 'true' && vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
+    if: github.event_name == 'schedule' && needs.candidate.outputs.ready == 'true' && vars.IOS_AUTO_FOLLOW == 'true' && github.ref == 'refs/heads/ios'
     runs-on: ubuntu-latest
     permissions:
       contents: write
