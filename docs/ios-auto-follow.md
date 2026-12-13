@@ -5,6 +5,7 @@
 ## 试运行与发布
 
 - iOS 构建工作流手动运行时只上传测试产物。一个 `ios-v<版本>` 标签必须与 `pubspec.yaml` 版本完全一致；构建成功后上传 IPA、TIPA、SHA256SUMS 并创建草稿。
+- 手动运行 **Follow upstream Android for iOS** 只验证新上游候选，成功后在本次运行的 Artifacts 中下载；即使自动开关已开启，也不会推送 `ios`、创建标签或写入 Release。上游版本无变化时不生成候选，不能拿这种空跑当构建演练。测试用公开 Beta 应走单独的预发布流程。
 - 首次应在干净 GitHub Mac runner 完成安装包构建，在 iPhone/iPad 验证升级保留数据、配对/切网、文件与灵动岛，再启用定期跟进。普通提交不发版。
 - 同步工作流应只选上游稳定 Release（不选草稿、预发布或不断移动的 main），记录上游 tag **以及提交 SHA**。同一基线不重复发版，标签被重写时停住。
 - 基于当前 iOS 分支非破坏性三方合并。上游的 Android 发版工作流、截图及抓包记录不进入 iOS 自动同步；iOS 版本号与项目文件只允许由本仓库规则更新。出现未解决冲突或上游试图改本仓库发版工具时，不更新正式分支。冲突文件列在 Actions 日志中；因为合并未成功，不会推送带冲突的候选分支。
@@ -17,6 +18,6 @@
 
 候选分支合入默认分支后，先手动运行 **Build iOS unsigned package**。
 试运行安装通过后，在仓库 Settings → Secrets and variables → Actions → Variables
-建立 `IOS_AUTO_FOLLOW=true`。定时任务每天检查一次上游；设为 false 即停。
+建立 `IOS_AUTO_FOLLOW=true`。仅默认分支 `ios` 上的定时任务能晋级已验证候选；每天检查一次上游，设为 false 即停。
 缺省只生成 Release 草稿；确认要直接公开时再设 `IOS_PUBLIC_RELEASE=true`。
 正式分支保护如果禁止 Actions 推送，工作流会失败，不会绕过保护。
