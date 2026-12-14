@@ -57,9 +57,19 @@ jobs:
           lock.write_text(lock.read_text().replace('https://pub.flutter-io.cn', 'https://pub.dev'))
           PY
           flutter pub get --enforce-lockfile
-          if [[ "$GITHUB_REF_NAME" == sync/ios-platform-cleanup ]]; then
+          if [[ "$GITHUB_REF_NAME" == sync/ios-platform-cleanup-final ]]; then
             test ! -e android
             test ! -e third_party/flutter_overlay_window/example
+            icon_test=$(mktemp -d)
+            git archive HEAD | tar -x -C "$icon_test"
+            cp pubspec.lock "$icon_test/pubspec.lock"
+            (
+              cd "$icon_test"
+              flutter pub get --enforce-lockfile
+              dart run flutter_launcher_icons
+              test ! -e android
+              test -f ios/Runner/Assets.xcassets/AppIcon.appiconset/Contents.json
+            )
             flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
             flutter test --no-pub test/account_login_state_test.dart test/account_login_log_privacy_test.dart test/login_screen_test.dart test/reconnect_policy_test.dart test/file_api_test.dart test/file_tree_logic_test.dart test/file_tree_provider_test.dart test/file_tree_screen_test.dart test/update_service_test.dart
           fi

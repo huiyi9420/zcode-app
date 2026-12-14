@@ -1,7 +1,6 @@
 name: Follow upstream Android for iOS
 on:
-  schedule:
-    - cron: '37 2 * * *'
+  # Only manual previews until scheduled promotion is enabled explicitly in a separate change.
   workflow_dispatch:
 
 permissions:

@@ -14,10 +14,8 @@
 
 保留：iPad 布局、ActivityKit/灵动岛、Bundle ID 和 Widgets 扩展、iOS 构建入口。Android 专属悬浮窗和 APK 检查不在 iOS 启用。
 
-## 开启开关
+## 自动发布当前关闭
 
-候选分支合入默认分支后，先手动运行 **Build iOS unsigned package**。
-试运行安装通过后，在仓库 Settings → Secrets and variables → Actions → Variables
-建立 `IOS_AUTO_FOLLOW=true`。仅默认分支 `ios` 上的定时任务能晋级已验证候选；每天检查一次上游，设为 false 即停。
-缺省只生成 Release 草稿；确认要直接公开时再设 `IOS_PUBLIC_RELEASE=true`。
+当前工作流仅保留手动验证入口，未注册定时触发；即使仓库变量已有值，也不会自动推进分支或发版。
+如后续批准启用，先独立验收自动跟版和恢复流程，再通过单独变更恢复 cron，并核对 `IOS_AUTO_FOLLOW`、`IOS_PUBLIC_RELEASE` 的值。缺省只允许 Release 草稿；公开发布需另行确认。
 正式分支保护如果禁止 Actions 推送，工作流会失败，不会绕过保护。
