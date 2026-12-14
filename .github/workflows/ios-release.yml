@@ -57,6 +57,12 @@ jobs:
           lock.write_text(lock.read_text().replace('https://pub.flutter-io.cn', 'https://pub.dev'))
           PY
           flutter pub get --enforce-lockfile
+          if [[ "$GITHUB_REF_NAME" == sync/ios-platform-cleanup ]]; then
+            test ! -e android
+            test ! -e third_party/flutter_overlay_window/example
+            flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+            flutter test --no-pub test/account_login_state_test.dart test/account_login_log_privacy_test.dart test/login_screen_test.dart test/reconnect_policy_test.dart test/file_api_test.dart test/file_tree_logic_test.dart test/file_tree_provider_test.dart test/file_tree_screen_test.dart test/update_service_test.dart
+          fi
           FLUTTER="$(command -v flutter)" tool/build_tipa.sh
           cmp "dist/zcode-$PACKAGE_VERSION.ipa" "dist/zcode-$PACKAGE_VERSION.tipa"
           (

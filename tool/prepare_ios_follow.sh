@@ -30,6 +30,9 @@ fi
 if ! git merge --no-ff --no-commit "$upstream_sha"; then
   test -f "$(git rev-parse --git-path MERGE_HEAD)" || exit 3
 fi
+# The iOS fork does not track the Android app or the Android-only overlay demo.
+# Clear even upstream modify/delete conflicts under these deliberately excluded paths.
+git rm -r -f --ignore-unmatch -- android third_party/flutter_overlay_window/example
 # Never adopt upstream workflow or local forensic/build output changes.
 for excluded in .github/workflows work third_party/flutter_overlay_window/android/.gradle; do
   if git diff --name-only --diff-filter=U -- "$excluded" | grep -q .; then
