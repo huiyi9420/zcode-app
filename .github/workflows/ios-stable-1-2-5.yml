@@ -1,0 +1,136 @@
+name: Publish verified ZCode iOS 1.2.5
+on:
+  push:
+    branches:
+      - 'release/ios-1.2.5-stable'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-stable-1.2.5
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify iOS version and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^version:/ { print $2; exit }' pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" == 1.2.5 ]]
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Set up Flutter 3.44.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch 3.44.2 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = c9a6c484230f8b5e408ec57be1ef71dee1e77020
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          pod --version
+      - name: Build unsigned TIPA and IPA
+        shell: bash
+        env:
+          PUB_HOSTED_URL: https://pub.dev
+          FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+          CI: 'true'
+        run: |
+          set -euo pipefail
+          # The checked-in lockfile uses the local China mirror. Change only the
+          # host in the disposable runner checkout; retain all versions/hashes.
+          python3 - <<'PY'
+          from pathlib import Path
+          lock = Path('pubspec.lock')
+          lock.write_text(lock.read_text().replace('https://pub.flutter-io.cn', 'https://pub.dev'))
+          PY
+          flutter pub get --enforce-lockfile
+          flutter test --no-pub test/account_login_state_test.dart test/account_login_log_privacy_test.dart test/login_screen_test.dart
+          FLUTTER="$(command -v flutter)" tool/build_tipa.sh
+          cmp "dist/zcode-$PACKAGE_VERSION.ipa" "dist/zcode-$PACKAGE_VERSION.tipa"
+          (
+            cd dist
+            shasum -a 256 "zcode-$PACKAGE_VERSION.ipa" "zcode-$PACKAGE_VERSION.tipa" > SHA256SUMS.txt
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-packages
+          path: |
+            dist/*.tipa
+            dist/*.ipa
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-build-log
+          path: build/ios-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    if: github.repository == 'huiyi9420/zcode-app' && github.event_name == 'push' && github.ref == 'refs/heads/release/ios-1.2.5-stable'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-packages
+          path: dist
+      - name: Verify and publish the stable iOS release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=ios-v1.2.5
+          ipa=zcode-1.2.5.ipa
+          tipa=zcode-1.2.5.tipa
+          record="$RUNNER_TEMP/release.json"
+          (cd dist && sha256sum -c SHA256SUMS.txt && cmp "$ipa" "$tipa")
+          existing="$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$tag" | cut -f1)"
+          [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
+          if ! gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > "$record"; then
+            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **ZCode iOS 1.2.5 正式版（社区版）**
+
+          - 同步 Android v1.4.5 的共享功能，包括项目文件浏览、改动与差异查看、用量统计和会话重连。
+          - 保留 iOS 扫码和粘贴配对、iPad 布局与实时活动。
+          - 登录诊断日志不再记录授权回调网址或状态值，避免分享诊断日志时带出登录信息。
+
+          iOS 1.2.4 Beta 1 已完成用户真机试用。正式包重新构建并做了登录回归和校验，并非原 Beta 下载包。
+
+          **下载：** Assets 中的 `.tipa` 用于兼容的 TrollStore 环境，`.ipa` 为未签名包，需要自行重签或用兼容环境安装。两个包内容相同，任选其一。此发布不是 App Store 或 TestFlight 上架。
+          NOTES
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --latest=false               --title 'ZCode iOS 1.2.5' --notes-file "$RUNNER_TEMP/notes.md"
+            gh release view "$tag" --json isDraft,isPrerelease,targetCommitish,assets > "$record"
+          fi
+          jq -e --arg sha "$GITHUB_SHA" '(.isPrerelease | not) and .targetCommitish == $sha' "$record" >/dev/null
+          for asset in "$ipa" "$tipa" SHA256SUMS.txt; do
+            if ! jq -e --arg name "$asset" '.assets | any(.name == $name)' "$record" >/dev/null; then
+              jq -e '.isDraft' "$record" >/dev/null
+              gh release upload "$tag" "dist/$asset"
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/verified-release"
+          for asset in "$ipa" "$tipa" SHA256SUMS.txt; do
+            gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP/verified-release"
+            cmp "dist/$asset" "$RUNNER_TEMP/verified-release/$asset"
+          done
+          if jq -e '.isDraft' "$record" >/dev/null; then
+            gh release edit "$tag" --draft=false --prerelease=false --latest
+          fi
+          gh release view "$tag" --json isDraft,isPrerelease,url,assets | jq -e '.isDraft == false and .isPrerelease == false and (.assets | length == 3)'
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"

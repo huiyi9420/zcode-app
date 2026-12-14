@@ -186,17 +186,14 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
           onUrlChange: (change) {
             final url = change.url;
             if (url != null) {
-              appLog.d('[AccountLogin] onUrlChange: $url');
               _maybeConsumeCallback(url);
             }
           },
           onPageStarted: (url) {
-            appLog.d('[AccountLogin] onPageStarted: $url');
             _cancelLoadTimer();
             _maybeConsumeCallback(url);
           },
           onPageFinished: (url) async {
-            appLog.d('[AccountLogin] onPageFinished: $url');
             _cancelLoadTimer();
             // 最后一道兜底: 某些实现 onUrlChange/onPageStarted 都没赶上时,
             // 回调页加载完成后 URL 仍带 code (页面 JS 因缺 nonce 不会消费它)
@@ -210,7 +207,8 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
           onWebResourceError: (error) {
             // 子资源失败 (图片/CSS) 不当作页面失败, 只管主框架
             if (error.isForMainFrame != true) return;
-            _fail('页面加载失败 (${error.errorCode}): ${error.description}');
+            appLog.w('[AccountLogin] 授权页加载失败');
+            _fail('页面加载失败 (${error.errorCode})，请检查网络后重试');
           },
         ),
       )
@@ -226,14 +224,15 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
     }
     final cb = AccountLoginScreen.parseCallback(Uri.parse(url));
     if (cb == null) return;
-    appLog.i('[AccountLogin] 命中回调 URL: $url');
+    // 回调 URL 可能包含一次性授权码和 state，不写入可导出的日志。
+    appLog.i('[AccountLogin] 命中授权回调');
     _consumeCallback(cb);
   }
 
   void _consumeCallback(OAuthCallback cb) {
     if (cb.error != null) {
-      appLog.w('[AccountLogin] 回调带 error: ${cb.error}');
-      _fail('授权被拒绝: ${cb.error}');
+      appLog.w('[AccountLogin] 授权回调返回失败');
+      _fail('授权未完成，请重试');
       return;
     }
     _exchange(cb.code!, cb.state ?? '');
@@ -263,16 +262,13 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
       return;
     }
     setState(() => _phase = _LoginPhase.exchanging);
-    appLog.i(
-      '[AccountLogin] 开始换票: provider=${_provider?.name} state=${state.substring(0, state.length > 16 ? 16 : state.length)}...',
-    );
+    appLog.i('[AccountLogin] 开始换票');
     try {
       final tokens = await _api.exchangeToken(
         code: code,
         state: state,
         provider: _provider ?? OAuthProvider.zai,
       );
-      appLog.i('[AccountLogin] 换票成功: jwt=${tokens.zcodeJwtToken.length} 字符');
       final account = ZcodeAccount(
         jwt: tokens.zcodeJwtToken,
         provider: (_provider ?? OAuthProvider.zai).wireName,
@@ -285,14 +281,13 @@ class _AccountLoginScreenState extends ConsumerState<AccountLoginScreen> {
       ref.read(loginHintProvider.notifier).state = null;
       // 扫码 / 粘贴链接后登录: 接力连接那一台; 否则去设备选择页
       await continueAfterLogin(context, ref, account);
-    } catch (e) {
-      appLog.w('[AccountLogin] OAuth 换票失败: $e');
-      if (mounted) _fail('登录失败: $e');
+    } catch (_) {
+      appLog.w('[AccountLogin] OAuth 换票失败');
+      if (mounted) _fail('登录失败，请检查网络后重试');
     }
   }
 
   void _fail(String message) {
-    appLog.w('[AccountLogin] 失败: $message');
     if (!mounted) return;
     _cancelLoadTimer();
     setState(() {
