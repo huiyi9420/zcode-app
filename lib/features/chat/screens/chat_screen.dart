@@ -35,6 +35,7 @@ import '../widgets/code_block.dart';
 import '../widgets/thought_block.dart';
 import '../widgets/approval_cards.dart';
 import '../widgets/chat_helpers.dart';
+import '../widgets/chat_keyboard_dismiss_region.dart';
 import '../widgets/plan_card.dart';
 import '../widgets/plan_list.dart';
 import '../widgets/tool_activity.dart';
@@ -130,6 +131,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 外层 Scaffold 会消费 viewInsets；在它上面读取软件键盘高度。
+    final iosKeyboardVisible =
+        Theme.of(context).platform == TargetPlatform.iOS &&
+        MediaQuery.viewInsetsOf(context).bottom > 0;
     final workspace = ref.watch(selectedWorkspaceProvider);
     // ★ identity 必须按路由 workspaceKey 解析: 任务列表/搜索等跨工作区跳转
     // 不一定先更新全局选中项, 盲取选中项会得到「path 属 A、identity 属 B」的
@@ -230,6 +235,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             workspacePath: widget.workspaceKey,
             chatRef: chatRef,
             state: chatState,
+            iosKeyboardVisible: iosKeyboardVisible,
             onMenuTap: () {
               FocusManager.instance.primaryFocus?.unfocus();
               _revealKey.currentState?.open();
@@ -246,6 +252,7 @@ class _ChatScaffold extends ConsumerStatefulWidget {
   final String workspacePath;
   final ChatRef chatRef;
   final ChatState state;
+  final bool iosKeyboardVisible;
   final VoidCallback onMenuTap;
 
   const _ChatScaffold({
@@ -254,6 +261,7 @@ class _ChatScaffold extends ConsumerStatefulWidget {
     required this.workspacePath,
     required this.chatRef,
     required this.state,
+    required this.iosKeyboardVisible,
     required this.onMenuTap,
   });
 
@@ -265,6 +273,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   final _messageController = TextEditingController();
   final _scrollController = ScrollController();
   final _inputFocusNode = FocusNode();
+  Timer? _scrollAfterComposerFocus;
 
   // ── 待发送附件 (V4 分片上传, 对齐网页端图片发送) ──
   // 选图后挂 composer 附件条, 发送时逐张上传后随 sendText 引用发出,
@@ -391,8 +400,16 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     // 键盘弹起 (输入框聚焦) 时消息列表会被压缩, 自动滚到底部,
     // 避免最新消息被输入区遮挡 (等键盘动画完成再滚)
     _inputFocusNode.addListener(() {
+      _scrollAfterComposerFocus?.cancel();
       if (_inputFocusNode.hasFocus) {
-        Future.delayed(const Duration(milliseconds: 350), _scrollToBottom);
+        _scrollAfterComposerFocus = Timer(
+          const Duration(milliseconds: 350),
+          () {
+            if (mounted && _inputFocusNode.hasFocus && _pointerArmed == 0) {
+              _scrollToBottom();
+            }
+          },
+        );
       }
     });
   }
@@ -400,6 +417,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   @override
   void dispose() {
     _workflowRefreshTimer?.cancel();
+    _scrollAfterComposerFocus?.cancel();
     _messageController.dispose();
     _scrollController.dispose();
     _inputFocusNode.dispose();
@@ -812,6 +830,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
 
   @override
   Widget build(BuildContext context) {
+    final dismissComposerKeyboard = widget.iosKeyboardVisible;
     final autoExpandExecution = ref.watch(autoExpandExecutionProvider);
     final theme = Theme.of(context);
     final state = widget.state;
@@ -1180,7 +1199,21 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                     state.isLoadingHistory && state.messages.isEmpty
                         ? _ChatSkeleton(theme: theme, topInset: topInset)
                         : state.messages.isEmpty
-                        ? _buildWorkspaceHome(theme)
+                        ? ChatKeyboardDismissRegion(
+                            keyboardVisible: dismissComposerKeyboard,
+                            composerFocus: _inputFocusNode,
+                            child: CustomScrollView(
+                              physics: dismissComposerKeyboard
+                                  ? const AlwaysScrollableScrollPhysics()
+                                  : null,
+                              slivers: [
+                                SliverFillRemaining(
+                                  hasScrollBody: false,
+                                  child: _buildWorkspaceHome(theme),
+                                ),
+                              ],
+                            ),
+                          )
                         : Stack(
                             children: [
                               // 已有缓存内容时的同步指示条 (断连恢复/刷新中)
@@ -1198,129 +1231,146 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                 onNotification: _handleMetricsChanged,
                                 child: Listener(
                                   // 手指按下期间不做贴底跟随 (jumpTo 会打断手势)
-                                  onPointerDown: (_) => _pointerArmed++,
+                                  onPointerDown: (_) {
+                                    _pointerArmed++;
+                                    if (theme.platform == TargetPlatform.iOS) {
+                                      _scrollAfterComposerFocus?.cancel();
+                                    }
+                                  },
                                   onPointerUp: (_) => _pointerArmed =
                                       _pointerArmed > 0 ? _pointerArmed - 1 : 0,
                                   onPointerCancel: (_) => _pointerArmed =
                                       _pointerArmed > 0 ? _pointerArmed - 1 : 0,
-                                  child: CustomScrollView(
-                                    controller: _scrollController,
-                                    // ★ center 锚定双 sliver (见字段组注释):
-                                    // reverse 下 sliver 顺序 视觉底帽 → live 块 →
-                                    // center(older 块) → 视觉顶帽。live 增长向负向
-                                    // (视觉下方) 扩展坐标, older 翻页向正向扩展 —
-                                    // 已有内容坐标永不变化, 上翻阅读时流式输出零位移;
-                                    // 贴底跟随由 metrics 通知 jumpTo min。
-                                    reverse: true,
-                                    center: _centerSliverKey,
-                                    slivers: [
-                                      // 视觉最底留白 (负向末端)
-                                      const SliverToBoxAdapter(
-                                        child: SizedBox(height: AppSpacing.sm),
-                                      ),
-                                      // live 块: index 0 = 边界消息 (块顶, 紧邻锚点),
-                                      // 递增到最新消息, 审批卡在块尾 (视觉最底)
-                                      SliverPadding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
+                                  child: ChatKeyboardDismissRegion(
+                                    keyboardVisible: dismissComposerKeyboard,
+                                    composerFocus: _inputFocusNode,
+                                    child: CustomScrollView(
+                                      controller: _scrollController,
+                                      physics: dismissComposerKeyboard
+                                          ? const AlwaysScrollableScrollPhysics()
+                                          : null,
+                                      // ★ center 锚定双 sliver (见字段组注释):
+                                      // reverse 下 sliver 顺序 视觉底帽 → live 块 →
+                                      // center(older 块) → 视觉顶帽。live 增长向负向
+                                      // (视觉下方) 扩展坐标, older 翻页向正向扩展 —
+                                      // 已有内容坐标永不变化, 上翻阅读时流式输出零位移;
+                                      // 贴底跟随由 metrics 通知 jumpTo min。
+                                      reverse: true,
+                                      center: _centerSliverKey,
+                                      slivers: [
+                                        // 视觉最底留白 (负向末端)
+                                        const SliverToBoxAdapter(
+                                          child: SizedBox(
+                                            height: AppSpacing.sm,
+                                          ),
                                         ),
-                                        sliver: SliverList(
-                                          delegate: SliverChildBuilderDelegate(
-                                            (context, index) {
-                                              final liveCount =
-                                                  state.messages.length - bEnd;
-                                              if (index < liveCount) {
-                                                final msgIndex = bEnd + index;
-                                                final msg =
-                                                    state.messages[msgIndex];
+                                        // live 块: index 0 = 边界消息 (块顶, 紧邻锚点),
+                                        // 递增到最新消息, 审批卡在块尾 (视觉最底)
+                                        SliverPadding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                          ),
+                                          sliver: SliverList(
+                                            delegate: SliverChildBuilderDelegate(
+                                              (context, index) {
+                                                final liveCount =
+                                                    state.messages.length -
+                                                    bEnd;
+                                                if (index < liveCount) {
+                                                  final msgIndex = bEnd + index;
+                                                  final msg =
+                                                      state.messages[msgIndex];
+                                                  return KeyedSubtree(
+                                                    key: ValueKey(msg.id),
+                                                    child: _buildMessageItem(
+                                                      state,
+                                                      msgIndex,
+                                                      theme,
+                                                      lastUserIndex,
+                                                      autoExpandExecution,
+                                                    ),
+                                                  );
+                                                }
+                                                final perm =
+                                                    nonPlanPerms[index -
+                                                        liveCount];
                                                 return KeyedSubtree(
-                                                  key: ValueKey(msg.id),
-                                                  child: _buildMessageItem(
-                                                    state,
-                                                    msgIndex,
-                                                    theme,
-                                                    lastUserIndex,
-                                                    autoExpandExecution,
+                                                  key: ValueKey(
+                                                    'perm_${perm.id}',
+                                                  ),
+                                                  child: ApprovalCard(
+                                                    perm: perm,
+                                                    theme: theme,
+                                                    onAnswer:
+                                                        (
+                                                          optionId,
+                                                          decision,
+                                                        ) => ref
+                                                            .read(
+                                                              chatProvider(
+                                                                widget.chatRef,
+                                                              ).notifier,
+                                                            )
+                                                            .answerPermission(
+                                                              perm.id,
+                                                              optionId,
+                                                              decision,
+                                                              permOptions:
+                                                                  perm.options,
+                                                              permTraceId:
+                                                                  perm.traceId,
+                                                            ),
                                                   ),
                                                 );
-                                              }
-                                              final perm =
-                                                  nonPlanPerms[index -
-                                                      liveCount];
-                                              return KeyedSubtree(
-                                                key: ValueKey(
-                                                  'perm_${perm.id}',
-                                                ),
-                                                child: ApprovalCard(
-                                                  perm: perm,
-                                                  theme: theme,
-                                                  onAnswer:
-                                                      (
-                                                        optionId,
-                                                        decision,
-                                                      ) => ref
-                                                          .read(
-                                                            chatProvider(
-                                                              widget.chatRef,
-                                                            ).notifier,
-                                                          )
-                                                          .answerPermission(
-                                                            perm.id,
-                                                            optionId,
-                                                            decision,
-                                                            permOptions:
-                                                                perm.options,
-                                                            permTraceId:
-                                                                perm.traceId,
-                                                          ),
-                                                ),
-                                              );
-                                            },
-                                            childCount:
-                                                state.messages.length -
-                                                bEnd +
-                                                nonPlanPerms.length,
-                                            addAutomaticKeepAlives: false,
+                                              },
+                                              childCount:
+                                                  state.messages.length -
+                                                  bEnd +
+                                                  nonPlanPerms.length,
+                                              addAutomaticKeepAlives: false,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      // older 块 = center: index 0 = 最新的老消息
-                                      // (紧邻锚点), 递增到最旧; 翻页在尾部追加
-                                      SliverPadding(
-                                        key: _centerSliverKey,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                        ),
-                                        sliver: SliverList(
-                                          delegate: SliverChildBuilderDelegate(
-                                            (context, index) {
-                                              final msgIndex = bEnd - 1 - index;
-                                              final msg =
-                                                  state.messages[msgIndex];
-                                              return KeyedSubtree(
-                                                key: ValueKey(msg.id),
-                                                child: _buildMessageItem(
-                                                  state,
-                                                  msgIndex,
-                                                  theme,
-                                                  lastUserIndex,
-                                                  autoExpandExecution,
+                                        // older 块 = center: index 0 = 最新的老消息
+                                        // (紧邻锚点), 递增到最旧; 翻页在尾部追加
+                                        SliverPadding(
+                                          key: _centerSliverKey,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                          ),
+                                          sliver: SliverList(
+                                            delegate:
+                                                SliverChildBuilderDelegate(
+                                                  (context, index) {
+                                                    final msgIndex =
+                                                        bEnd - 1 - index;
+                                                    final msg = state
+                                                        .messages[msgIndex];
+                                                    return KeyedSubtree(
+                                                      key: ValueKey(msg.id),
+                                                      child: _buildMessageItem(
+                                                        state,
+                                                        msgIndex,
+                                                        theme,
+                                                        lastUserIndex,
+                                                        autoExpandExecution,
+                                                      ),
+                                                    );
+                                                  },
+                                                  childCount: bEnd,
+                                                  addAutomaticKeepAlives: false,
                                                 ),
-                                              );
-                                            },
-                                            childCount: bEnd,
-                                            addAutomaticKeepAlives: false,
                                           ),
                                         ),
-                                      ),
-                                      // 视觉最顶留白 (正向末端) — 加高到胶囊栏下,
-                                      // 翻到最旧消息时第一条不被悬浮头部遮挡
-                                      SliverToBoxAdapter(
-                                        child: SizedBox(
-                                          height: AppSpacing.sm + topInset,
+                                        // 视觉最顶留白 (正向末端) — 加高到胶囊栏下,
+                                        // 翻到最旧消息时第一条不被悬浮头部遮挡
+                                        SliverToBoxAdapter(
+                                          child: SizedBox(
+                                            height: AppSpacing.sm + topInset,
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
