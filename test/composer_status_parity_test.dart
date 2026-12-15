@@ -105,7 +105,7 @@ void main() {
     },
   );
   testWidgets(
-    'workflow is always reachable at phone width without a duplicate file chip',
+    'running workflow fits phone width without a duplicate file chip',
     (tester) async {
       tester.view.physicalSize = const Size(320, 680);
       tester.view.devicePixelRatio = 1;
@@ -122,6 +122,7 @@ void main() {
               ],
               responding: true,
               active: 1,
+              activeWorkflows: 1,
               onPlan: () => taps.add('plan'),
               onWorkflows: () => taps.add('workflows'),
               onAgents: () => taps.add('agents'),
@@ -131,7 +132,7 @@ void main() {
       );
       expect(find.text('处理中 1/2'), findsOneWidget);
       expect(find.text('活跃中 1'), findsOneWidget);
-      expect(find.text('工作流'), findsOneWidget);
+      expect(find.text('工作流 1'), findsOneWidget);
       expect(find.textContaining('文件变更', findRichText: true), findsNothing);
       for (final label in ['查看任务进度', '查看工作流与历史', '查看活跃子代理和后台终端']) {
         await tester.tap(find.byTooltip(label));

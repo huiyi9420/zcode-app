@@ -26,7 +26,8 @@ class ComposerStatusBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (plan.isEmpty && active == 0 && onWorkflows == null) {
+    final showWorkflows = activeWorkflows > 0 && onWorkflows != null;
+    if (plan.isEmpty && active == 0 && !showWorkflows) {
       return const SizedBox.shrink();
     }
     final theme = Theme.of(context);
@@ -67,11 +68,11 @@ class ComposerStatusBar extends StatelessWidget {
                 Text('$phase $done/${plan.length}'),
                 onPlan,
               ),
-            if (onWorkflows != null)
+            if (showWorkflows)
               chip(
                 Icons.hub_outlined,
                 '查看工作流与历史',
-                Text(activeWorkflows > 0 ? '工作流 $activeWorkflows' : '工作流'),
+                Text('工作流 $activeWorkflows'),
                 onWorkflows!,
               ),
             if (active > 0)

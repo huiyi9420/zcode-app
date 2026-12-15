@@ -1629,7 +1629,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       active: liveSubagentsFor(state).length + runningTerminals(state),
       activeWorkflows: workflowRunsFor(
         state,
-      ).values.where((r) => r.isActive).length,
+      ).values.where((r) => r.status == 'running').length,
       onWorkflows: widget.chatRef.taskId == null
           ? null
           : () => _openWorkflows(context),
