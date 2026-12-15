@@ -28,10 +28,14 @@ class RevealDrawer extends StatefulWidget {
     required this.drawer,
     required this.child,
     this.backdropColor = AppColors.darkBg,
+    this.openSwipeEdgeWidth,
   });
 
   /// 抽屉内容 (不含宽度/背景壳, 由本组件负责)
   final Widget drawer;
+
+  /// Null preserves full-width swipe; otherwise start close to the left edge.
+  final double? openSwipeEdgeWidth;
 
   /// 被推开的主页面
   final Widget child;
@@ -147,6 +151,11 @@ class RevealDrawerState extends State<RevealDrawer>
   void _onPointerDown(PointerDownEvent e) {
     if (_pointer != null) return; // 只跟第一根手指
     if (_controller.value > 0) return; // 只在完全关闭态跟手开 (开态关闭走页面手势)
+    final edge = widget.openSwipeEdgeWidth;
+    if (edge != null &&
+        (e.kind != PointerDeviceKind.touch || e.localPosition.dx > edge)) {
+      return;
+    }
     _pointer = e.pointer;
     _start = e.position;
     _latched = false;
@@ -160,6 +169,12 @@ class RevealDrawerState extends State<RevealDrawer>
     final dx = e.position.dx - _start!.dx;
     final dy = e.position.dy - _start!.dy;
     if (!_latched) {
+      if (widget.openSwipeEdgeWidth != null &&
+          dy.abs() > _kLatchMinDx &&
+          dy.abs() >= dx.abs()) {
+        _blocked = true; // Do not reclassify a vertical scroll mid-gesture.
+        return;
+      }
       // 横向明显占优才认作开抽屉拖拽 (纵向滚动列表零干扰)
       if (dx > _kLatchMinDx && dx > dy.abs() * _kLatchDyRatio) {
         _latched = true;
@@ -207,9 +222,7 @@ class RevealDrawerState extends State<RevealDrawer>
     _start = null;
     if (!_latched) return;
     _latched = false;
-    _settle(
-      velocityX: _tracker?.getVelocity().pixelsPerSecond.dx ?? 0,
-    );
+    _settle(velocityX: _tracker?.getVelocity().pixelsPerSecond.dx ?? 0);
   }
 
   void _onPointerCancel(PointerCancelEvent e) {

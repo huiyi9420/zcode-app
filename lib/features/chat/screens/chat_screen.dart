@@ -135,9 +135,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     // 外层 Scaffold 会消费 viewInsets；在它上面读取软件键盘高度。
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     final iosKeyboardVisible =
-        Theme.of(context).platform == TargetPlatform.iOS &&
-        MediaQuery.viewInsetsOf(context).bottom > 0;
+        isIos && MediaQuery.viewInsetsOf(context).bottom > 0;
     final workspace = ref.watch(selectedWorkspaceProvider);
     // ★ identity 必须按路由 workspaceKey 解析: 任务列表/搜索等跨工作区跳转
     // 不一定先更新全局选中项, 盲取选中项会得到「path 属 A、identity 属 B」的
@@ -193,11 +193,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         body: RevealDrawer(
           key: _revealKey,
           backdropColor: drawerBg,
+          openSwipeEdgeWidth: isIos ? AppSpacing.xl : null,
           drawer: HistoryDrawer(
             backgroundColor: drawerBg,
             workspacePath: widget.workspaceKey,
             currentTaskId: widget.taskId,
             onSelected: (selectedTaskId) {
+              if (selectedTaskId == widget.taskId) {
+                _revealKey.currentState?.close();
+                return;
+              }
               // 选了历史会话: 用新 taskId 跳转
               // replace: 原地替换当前 chat 路由, 不叠加新 chat, 保持工作区列表在栈底
               context.replace(
@@ -207,6 +212,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             },
             // 任务列表视图: 草稿对话任务在各自 draft 工作区, 跳转带任务自身工作区
             onSelectedInWorkspace: (selectedTaskId, wsKey) {
+              if (selectedTaskId == widget.taskId &&
+                  Workspace.samePath(wsKey, widget.workspaceKey)) {
+                _revealKey.currentState?.close();
+                return;
+              }
               context.replace(
                 '${AppRoutes.chat}?workspace=${Uri.encodeComponent(wsKey)}'
                 '&task=${Uri.encodeComponent(selectedTaskId)}',
@@ -408,7 +418,11 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         _scrollAfterComposerFocus = Timer(
           const Duration(milliseconds: 350),
           () {
-            if (mounted && _inputFocusNode.hasFocus && _pointerArmed == 0) {
+            if (mounted &&
+                _inputFocusNode.hasFocus &&
+                _pointerArmed == 0 &&
+                (_isAtBottom ||
+                    Theme.of(context).platform != TargetPlatform.iOS)) {
               _scrollToBottom();
             }
           },
@@ -480,7 +494,16 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     if ((oldWidget.state.isLoadingHistory && !widget.state.isLoadingHistory) ||
         (oldCount == 0 && newCount > 0)) {
       if (oldCount == 0 || _isAtBottom) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              _pointerArmed != 0 ||
+              !_isAtBottom ||
+              !_scrollController.hasClients ||
+              _scrollController.position.isScrollingNotifier.value) {
+            return;
+          }
+          _jumpToBottom();
+        });
       }
       _continueIfNoScrollSpace();
     }
@@ -877,7 +900,9 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final n = state.pendingPermissions.length;
-      if (n > _lastPendingPermCount && _scrollController.hasClients) {
+      if (n > _lastPendingPermCount &&
+          _scrollController.hasClients &&
+          (_isAtBottom || theme.platform != TargetPlatform.iOS)) {
         _scrollToBottom();
       }
       _lastPendingPermCount = n;

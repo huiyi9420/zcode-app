@@ -12,16 +12,18 @@ void _usePhoneViewport(WidgetTester tester) {
   addTearDown(tester.view.reset);
 }
 
-Widget _host(GlobalKey<RevealDrawerState> key, Widget body) => MaterialApp(
-  home: RevealDrawer(
-    key: key,
-    drawer: const Material(
-      color: Colors.black,
-      child: Center(child: Text('DRAWER')),
-    ),
-    child: body,
-  ),
-);
+Widget _host(GlobalKey<RevealDrawerState> key, Widget body, {double? edge}) =>
+    MaterialApp(
+      home: RevealDrawer(
+        key: key,
+        openSwipeEdgeWidth: edge,
+        drawer: const Material(
+          color: Colors.black,
+          child: Center(child: Text('DRAWER')),
+        ),
+        child: body,
+      ),
+    );
 
 /// 主页面当前被推开的水平位移 (页面层 Transform 的矩阵平移 x 之和;
 /// scale 的 alignment 是左中, 其矩阵 x 平移恒为 0, 不影响结果)
@@ -53,14 +55,34 @@ Future<void> _drag(
 }
 
 void main() {
+  testWidgets('边缘模式只允许左边缘明确右滑，不把竖滚转成打开', (tester) async {
+    _usePhoneViewport(tester);
+    final key = GlobalKey<RevealDrawerState>();
+    await tester.pumpWidget(
+      _host(key, const Scaffold(body: Center(child: Text('PAGE'))), edge: 20),
+    );
+    await _drag(tester, const Offset(100, 360), const Offset(180, 12));
+    expect(key.currentState!.isOpen, isFalse);
+    final gesture = await tester.startGesture(const Offset(10, 320));
+    await gesture.moveBy(const Offset(2, 16));
+    await gesture.moveBy(const Offset(200, 0));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(key.currentState!.isOpen, isFalse);
+    await _drag(tester, const Offset(10, 320), const Offset(180, 5));
+    expect(key.currentState!.isOpen, isTrue);
+    key.currentState!.close();
+    await tester.pumpAndSettle();
+    key.currentState!.open();
+    await tester.pumpAndSettle();
+    expect(key.currentState!.isOpen, isTrue);
+  });
+
   testWidgets('空白区域右滑跟手 → 进度递增, 松手过半开抽屉', (tester) async {
     _usePhoneViewport(tester); // 抽屉宽 = min(360*0.8, 330) = 288
     final key = GlobalKey<RevealDrawerState>();
     await tester.pumpWidget(
-      _host(
-        key,
-        const Scaffold(body: Center(child: Text('PAGE'))),
-      ),
+      _host(key, const Scaffold(body: Center(child: Text('PAGE')))),
     );
 
     // 跟手: 页面随手指逐渐被推开
@@ -131,11 +153,7 @@ void main() {
     );
     // 起点在横向滚动条上: 右滑 (在 0 位置被钳制, 无滚动) 不应开抽屉
     await _drag(tester, const Offset(200, 400), const Offset(120, 0));
-    expect(
-      key.currentState!.isOpen,
-      isFalse,
-      reason: '起点在横向滚动内容上时必须让路',
-    );
+    expect(key.currentState!.isOpen, isFalse, reason: '起点在横向滚动内容上时必须让路');
     // 左滑: 内容正常滚动
     final hsv = tester.state<ScrollableState>(find.byType(Scrollable).first);
     await _drag(tester, const Offset(200, 400), const Offset(-120, 0));
@@ -149,12 +167,7 @@ void main() {
       _host(
         key,
         const Scaffold(
-          body: Center(
-            child: SizedBox(
-              width: 200,
-              child: TextField(),
-            ),
-          ),
+          body: Center(child: SizedBox(width: 200, child: TextField())),
         ),
       ),
     );
@@ -162,11 +175,7 @@ void main() {
     await _drag(tester, fieldCenter, const Offset(120, 0));
     expect(key.currentState!.isOpen, isFalse, reason: '输入框上右滑应让路 (选词)');
     await _drag(tester, const Offset(120, 200), const Offset(240, 0));
-    expect(
-      key.currentState!.isOpen,
-      isTrue,
-      reason: '非输入框区域右滑仍应正常开抽屉',
-    );
+    expect(key.currentState!.isOpen, isTrue, reason: '非输入框区域右滑仍应正常开抽屉');
   });
 
   testWidgets('纵向滑动不开抽屉', (tester) async {

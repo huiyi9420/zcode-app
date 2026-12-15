@@ -1650,6 +1650,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     int limit = 200,
     bool rebuild = true,
   }) async {
+    final requestedEpoch = _v4LogEpoch;
     final resp = await _relay.conversationRowsRangeV4(
       workspacePath: _ref.workspacePath,
       workspaceIdentity: _ref.workspaceIdentity,
@@ -1658,6 +1659,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
       limit: limit,
     );
     final epoch = resp['atLogEpoch'] as String?;
+    if (requestedEpoch != _v4LogEpoch && epoch != _v4LogEpoch) {
+      return false; // A newer subscription changed the log during this read.
+    }
     if (_v4LogEpoch != null &&
         _v4LogEpoch!.isNotEmpty &&
         epoch != null &&
@@ -1686,7 +1690,10 @@ class ChatNotifier extends StateNotifier<ChatState> {
         (_rowsFirstRowId == null || first < _rowsFirstRowId!)) {
       _rowsFirstRowId = first;
     }
-    _hasMoreOlder = resp['hasMore'] == true;
+    // A tail refill's hasMore describes its own window, not our cached prefix.
+    if (beforeRowId != null || first == _rowsFirstRowId) {
+      _hasMoreOlder = resp['hasMore'] == true;
+    }
     if (rebuild) _rebuildMessagesFromRows();
     appLog.d(
       '[Chat] rowsRange: +$merged 行 (before=$beforeRowId '
@@ -1697,7 +1704,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
   /// 往上翻页: 加载更早的历史行 (滚动到顶部附近触发)
   Future<void> loadOlder() async {
-    if (_taskId == null || _loadingOlder || !_hasMoreOlder) return;
+    if (_taskId == null || _loadingOlder || !_hasMoreOlder || _rows.isEmpty) {
+      return;
+    }
     final oldest = _rows.keys.reduce((a, b) => a < b ? a : b);
     if (oldest <= 1) {
       _hasMoreOlder = false;
@@ -1706,8 +1715,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _loadingOlder = true;
     state = state.copyWith(isLoadingHistory: true);
     try {
-      final got = await _fetchRowsRange(beforeRowId: oldest, limit: 100);
-      if (!got) _hasMoreOlder = false;
+      await _fetchRowsRange(beforeRowId: oldest, limit: 100);
       _cacheCurrentMessages();
     } catch (e) {
       appLog.w('[Chat] loadOlder 失败: $e');
@@ -1976,23 +1984,48 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
     if (frame.payload is V4SnapshotPayload) {
       final snap = (frame.payload as V4SnapshotPayload).snapshot;
+      final previousEpoch = _v4LogEpoch;
+      final previousFirst = _rowsFirstRowId;
+      final previousHasMore = _hasMoreOlder;
       _v4SubscriptionId = frame.subscriptionId;
-      _v4LogEpoch = snap.logEpoch;
       _v4Seq = snap.seq;
       _v4Revision = snap.revision;
       // 空 window 的快照 (会话未物化/订阅退化) 不清空已渲染内容,
       // 否则点击历史会话时会闪掉缓存变成"新会话"空屏
-      if (snap.rows.window.isEmpty && _rows.isNotEmpty) {
+      if (snap.rows.window.isEmpty &&
+          _rows.isNotEmpty &&
+          (previousEpoch == snap.logEpoch || snap.logEpoch.isEmpty)) {
         appLog.w(
           '[Chat] V4 空快照到达, 忽略 (topic=${frame.topic} '
           'sub=${frame.subscriptionId} 现有 ${_rows.length} rows)',
         );
         return;
       }
-      // 清空并重建 rows
-      _rows.clear();
+      // 同一日志的尾部快照不等于整段历史。保留窗口之前已读的行；
+      // 窗口内和之后仍以服务端为准，换纪元或明确缩短时才重建。
+      final windowFirst = snap.rows.window.fold<int?>(
+        null,
+        (first, row) => first == null || row.rowId < first ? row.rowId : first,
+      );
+      final preservePrefix =
+          previousEpoch == snap.logEpoch &&
+          snap.logEpoch.isNotEmpty &&
+          windowFirst != null &&
+          (snap.rows.totalCount == 0 ||
+              snap.rows.totalCount >= _rowsTotalCount);
+      if (preservePrefix) {
+        _rows.removeWhere((id, _) => id >= windowFirst);
+      } else {
+        _rows.clear();
+      }
       _stableTurns.clear();
-      _turnHeaderRowIds.clear();
+      _turnHeaderRowIds
+        ..clear()
+        ..addEntries(
+          _rows.values.whereType<V4TurnHeaderRow>().map(
+            (row) => MapEntry(row.turnId, row.rowId),
+          ),
+        );
       _dirtyFrom = 0;
       for (final r in snap.rows.window) {
         _rows[r.rowId] = r;
@@ -2007,8 +2040,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
           .map((r) => r.rowId)
           .fold<int?>(null, (a, b) => a == null || b < a ? b : a);
       _rowsTotalCount = snap.rows.totalCount;
-      // 窗口之前还有更早行 → 允许翻页 (全量加载循环的启动条件)
-      _hasMoreOlder = (_rowsFirstRowId ?? 1) > 1;
+      _hasMoreOlder = preservePrefix && previousFirst == _rowsFirstRowId
+          ? previousHasMore
+          : (_rowsFirstRowId ?? 1) > 1;
       // ★ 先应用快照状态 (control.phase → isResponding), 再重建消息。
       // 加载期间屏上已有内容 (缓存全量/重连视图) → 跳过中间重建,
       // 否则这里会把整屏缩成尾部窗口, 随后翻页再撑回来, 视图来回跳。
