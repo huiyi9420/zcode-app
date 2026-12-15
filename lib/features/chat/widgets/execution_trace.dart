@@ -65,6 +65,7 @@ ExecutionStatus _toolStatus(String s) => switch (s) {
 /// 子代理行 wire 状态 → 弹窗头部状态 (wire 四态: running/success/failed/cancelled)
 ExecutionStatus _mapSubagentStatus(String s) => switch (s) {
   'running' => ExecutionStatus.running,
+  'blocked' => ExecutionStatus.pending,
   'failed' => ExecutionStatus.error,
   'cancelled' => ExecutionStatus.cancelled,
   _ => ExecutionStatus.success, // success / 未知
@@ -93,6 +94,7 @@ ExecutionNode? _partToNode(MessagePart p, int seq) {
         subtitle: p.summaryText.isEmpty ? null : p.summaryText,
         status: switch (p.status) {
           'running' => ExecutionStatus.running,
+          'blocked' => ExecutionStatus.pending,
           'failed' => ExecutionStatus.error,
           'cancelled' => ExecutionStatus.cancelled,
           _ => ExecutionStatus.success,
@@ -238,13 +240,23 @@ String exploreSummary(List<ToolActivity> activities) {
 /// 思考/子代理/MCP/不可进组工具都会断开吸收。
 List<ExecutionNode> buildExecutionNodes(List<MessagePart> parts) {
   final nodes = <ExecutionNode>[];
+  final positions = <(ExecutionNodeKind, String), int>{};
   var seq = 0;
   for (final p in parts) {
     if (p is ToolPart && (isPlanTool(p.activity) || isTodoTool(p.activity))) {
       continue;
     }
     final n = _partToNode(p, seq++);
-    if (n != null) nodes.add(n);
+    if (n == null) continue;
+    final id = (n.kind, n.id);
+    final previous = n.id.isEmpty ? null : positions[id];
+    if (previous != null) {
+      // Replayed rows keep their original position, with the latest state.
+      nodes[previous] = n;
+    } else {
+      if (n.id.isNotEmpty) positions[id] = nodes.length;
+      nodes.add(n);
+    }
   }
   return _absorbExploreRuns(nodes);
 }
@@ -292,6 +304,7 @@ List<ExecutionNode> _absorbExploreRuns(List<ExecutionNode> nodes) {
 /// [onLoadChildren]: 子代理 children 懒加载器 (可空 = 无下钻)
 class ExecutionNodeList extends StatelessWidget {
   final List<ExecutionNode> nodes;
+  final bool expandThinking;
   final ThemeData theme;
   final Color inkColor;
   final Future<List<MessagePart>> Function(String childSessionId)?
@@ -306,6 +319,7 @@ class ExecutionNodeList extends StatelessWidget {
   const ExecutionNodeList({
     super.key,
     required this.nodes,
+    this.expandThinking = false,
     required this.theme,
     required this.inkColor,
     this.onLoadChildren,
@@ -318,13 +332,26 @@ class ExecutionNodeList extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        for (final n in nodes)
-          ExecutionNodeWidget(
-            node: n,
-            theme: theme,
-            inkColor: inkColor,
-            onLoadChildren: onLoadChildren,
-            onLiveRefresh: onLiveRefresh,
+        for (final (index, n) in nodes.indexed)
+          KeyedSubtree(
+            key: ValueKey((n.kind, n.id.isEmpty ? index : n.id)),
+            child:
+                expandThinking &&
+                    n.kind == ExecutionNodeKind.thinking &&
+                    n.thoughtText?.isNotEmpty == true
+                ? ThoughtBlock(
+                    thought: n.thoughtText!,
+                    theme: theme,
+                    durationMs: n.durationMs,
+                    defaultExpanded: true,
+                  )
+                : ExecutionNodeWidget(
+                    node: n,
+                    theme: theme,
+                    inkColor: inkColor,
+                    onLoadChildren: onLoadChildren,
+                    onLiveRefresh: onLiveRefresh,
+                  ),
           ),
       ],
     );
@@ -609,7 +636,8 @@ class _ExecutionDetailSheetState extends State<_ExecutionDetailSheet> {
     super.initState();
     if (widget.node.kind == ExecutionNodeKind.subagent) _ensureChildren();
     if (widget.node.kind == ExecutionNodeKind.subagent &&
-        widget.node.status == ExecutionStatus.running &&
+        (widget.node.status == ExecutionStatus.running ||
+            widget.node.status == ExecutionStatus.pending) &&
         widget.onLiveRefresh != null &&
         widget.node.subagent?.childSessionId != null) {
       _liveTimer = Timer.periodic(

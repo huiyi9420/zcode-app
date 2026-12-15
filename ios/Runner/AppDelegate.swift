@@ -12,6 +12,9 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NativeFilePreview") {
+      NativeFilePreview.register(with: registrar)
+    }
     // 灵动岛实时活动桥 (iOS 16.1+; 低版本/Android 侧 Dart 已门控 no-op)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "LiveActivityBridge") {
       LiveActivityBridge.register(with: registrar)

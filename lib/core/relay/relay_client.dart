@@ -179,7 +179,6 @@ class RelayClient {
   final _conversationSubscribedController =
       StreamController<String>.broadcast();
 
-
   /// 等 RPC ready (同步检查 + stream 等待), 带超时。
   Future<void> waitRpcReady(Duration timeout) async {
     if (_rpcReady) return;
@@ -193,7 +192,6 @@ class RelayClient {
   /// 进行中的连接 Future (单飞: 保证同一时刻只开一个 socket)
   /// zcode relay 同一 device_sid 只允许一个终端, 开两个会互相 KICK。
   Future<void>? _connectFuture;
-
 
   static const _heartbeatInterval = Duration(seconds: 30);
 
@@ -278,7 +276,10 @@ class RelayClient {
     // JWT → 换短时 terminal token → URL 追加 ?token=&mid= →
     // ws2 无 auth_challenge/HMAC, auth_init 不带 role
     final connectUrl = await _accountConnectUrl();
-    final headers = {'Origin': 'https://zcode.z.ai', 'User-Agent': 'Mozilla/5.0'};
+    final headers = {
+      'Origin': 'https://zcode.z.ai',
+      'User-Agent': 'Mozilla/5.0',
+    };
     _log('info', 'Connecting to ${_logSafeUrl(connectUrl)}');
 
     // ★ 必须带超时: 后台挂起时网络被系统掐断, 无超时的 connect 会永久挂起,
@@ -613,7 +614,10 @@ class RelayClient {
       case 'error':
         final code = '${msg['code'] ?? 'unknown'}';
         final detail = msg['message'];
-        _log('error', 'Server error: $code${detail == null ? '' : ' ($detail)'}');
+        _log(
+          'error',
+          'Server error: $code${detail == null ? '' : ' ($detail)'}',
+        );
         // 握手阶段的 error 帧 = 请求被明确拒绝: 立刻以可读原因结束认证等待
         final auth = _authCompleter;
         if (auth != null && !auth.isCompleted) {
@@ -1199,7 +1203,7 @@ class RelayClient {
     _log(
       'info',
       'Reconnect in ${delay.inMilliseconds}ms '
-      '(#${_backoff.attempts}, 指数退避+抖动)',
+          '(#${_backoff.attempts}, 指数退避+抖动)',
     );
     _reconnectTimer = Timer(delay, () async {
       _reconnectTimer = null;
@@ -1402,11 +1406,9 @@ class RelayClient {
   /// 远程工作区连接掉线后 bridge-open 会报「请先重连」, 先调这个再开桥。
   Future<void> reconnectWorkspace(String workspaceKey) async {
     _log('info', 'Reconnecting workspace: $workspaceKey');
-    final resp = await _requestResponse(
-      'workspace-reconnect-request',
-      {'workspaceKey': workspaceKey},
-      timeout: const Duration(seconds: 45),
-    );
+    final resp = await _requestResponse('workspace-reconnect-request', {
+      'workspaceKey': workspaceKey,
+    }, timeout: const Duration(seconds: 45));
     if (resp['success'] != true) {
       throw Exception(
         'workspace reconnect failed: ${resp['error'] ?? resp['success']}',
@@ -1443,7 +1445,8 @@ class RelayClient {
     // ★ 桌面端硬规则: project 与 taskId 互斥; taskId 必须配 taskHostId 才有
     // 切窗能力。任务缺 hostId 但有项目信息 → 走项目导航 (省略 taskId,
     // 会话靠订阅定位, 不影响打开)。
-    final navByProject = taskId != null && taskHostId == null && project != null;
+    final navByProject =
+        taskId != null && taskHostId == null && project != null;
     final effTaskId = navByProject ? null : taskId;
     final resp = _requestResponse('workspace-bridge-open', {
       'bridgeSessionId': bridgeSessionId,
@@ -1456,9 +1459,9 @@ class RelayClient {
     _log(
       'info',
       'bridge-open 帧: ws=$workspaceKey '
-      'taskId=${effTaskId ?? "无"} taskHostId=${effTaskId != null ? (taskHostId ?? "无") : "无"} '
-      'project=${effTaskId == null ? (project ?? "无") : "无"}'
-      '${navByProject ? " (任务缺 hostId, 改走项目导航)" : ""}',
+          'taskId=${effTaskId ?? "无"} taskHostId=${effTaskId != null ? (taskHostId ?? "无") : "无"} '
+          'project=${effTaskId == null ? (project ?? "无") : "无"}'
+          '${navByProject ? " (任务缺 hostId, 改走项目导航)" : ""}',
     );
     _v4HandshakeDone = false;
     _v4HandshakeFuture = null;
@@ -1876,13 +1879,12 @@ class RelayClient {
     // 拆 'provider/model': 取第一段作 providerId, 余段并回 modelId
     // (防御 modelId 含斜杠的非预期形态)
     final idx = model.indexOf('/');
-    final modelObj =
-        idx > 0
-            ? {
-              'providerId': model.substring(0, idx),
-              'modelId': model.substring(idx + 1),
-            }
-            : {'modelId': model};
+    final modelObj = idx > 0
+        ? {
+            'providerId': model.substring(0, idx),
+            'modelId': model.substring(idx + 1),
+          }
+        : {'modelId': model};
 
     Map<String, dynamic> args(bool asObject) => {
       'workspacePath': workspacePath,
@@ -1892,16 +1894,12 @@ class RelayClient {
     };
 
     try {
-      final resp = await _rpcCall('zcode-session', 'setModel', [
-        args(true),
-      ]);
+      final resp = await _rpcCall('zcode-session', 'setModel', [args(true)]);
       if (resp.body is Map) return resp.body as Map<String, dynamic>;
       return {'raw': resp.body};
     } on RpcException {
       // 旧版桌面端 (3.16 前) 只认字符串 model
-      final resp = await _rpcCall('zcode-session', 'setModel', [
-        args(false),
-      ]);
+      final resp = await _rpcCall('zcode-session', 'setModel', [args(false)]);
       if (resp.body is Map) return resp.body as Map<String, dynamic>;
       return {'raw': resp.body};
     }
@@ -2015,7 +2013,9 @@ class RelayClient {
       _log('info', 'V4 subscribe: subscriptionId=$subscriptionId');
       _log('debug', 'V4 subscribe: subData=${_trunc(subData, 300)}');
       if (!_conversationSubscribedController.isClosed) {
-        _conversationSubscribedController.add(workspaceIdentity ?? workspacePath);
+        _conversationSubscribedController.add(
+          workspaceIdentity ?? workspacePath,
+        );
       }
       return controller.stream;
     } catch (e) {
@@ -2185,6 +2185,40 @@ class RelayClient {
     ]);
     if (resp.body is Map) return resp.body as Map<String, dynamic>;
     return {'raw': resp.body};
+  }
+
+  /// The official desktop session journal. Both methods are read-only.
+  Future<Map<String, dynamic>> workflowJournalV4({
+    required String workspacePath,
+    required String sessionId,
+    String? workspaceIdentity,
+    String? runId,
+    int? afterSequence,
+  }) async {
+    final resp = await _rpcCall(
+      'zcode-agent',
+      runId == null
+          ? 'conversationWorkflowRunsV4'
+          : 'conversationWorkflowRunEventsV4',
+      [
+        {
+          'workspacePath': workspacePath,
+          if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
+          'sessionId': sessionId,
+          if (runId != null) 'runId': runId,
+          if (runId != null && afterSequence != null)
+            'afterSequence': afterSequence,
+          'limit': runId == null ? 64 : 100,
+        },
+      ],
+      timeout: const Duration(seconds: 12),
+    );
+    final body = resp.body;
+    final listKey = runId == null ? 'runs' : 'events';
+    if (body is! Map || body[listKey] is! List) {
+      throw StateError('Workflow journal unavailable');
+    }
+    return Map<String, dynamic>.from(body);
   }
 
   /// V4 获取计划
@@ -2565,7 +2599,10 @@ class RelayClient {
     final id = _rpcReqId;
     final controller = StreamController<Map<String, dynamic>>();
     _indexFrameSubs[id] = controller;
-    _log('info', '→ LISTEN #$id: $channel.$event args=${_trunc(listenArgs, 200)}');
+    _log(
+      'info',
+      '→ LISTEN #$id: $channel.$event args=${_trunc(listenArgs, 200)}',
+    );
     _sendRpcFrameData(RpcCodec.encodeListen(id, channel, event, listenArgs));
     return (
       stream: controller.stream,

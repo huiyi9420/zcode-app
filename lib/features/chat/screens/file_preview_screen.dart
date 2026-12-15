@@ -1,4 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../providers/app_providers.dart';
@@ -8,6 +12,7 @@ import '../../../shared/widgets/ai_markdown.dart';
 import '../../../shared/widgets/in_app_browser_screen.dart';
 import '../../../shared/widgets/mermaid_view.dart';
 import '../../../shared/widgets/code_highlight.dart';
+import '../../files/services/ios_file_preview.dart';
 
 // ================================================================
 // 路径解析纯函数 (供单测 / message_bubble / plan_card 复用)
@@ -227,22 +232,194 @@ class FilePreviewScreen extends ConsumerStatefulWidget {
 }
 
 class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
-  /// 超过 256K 字符只显示前 256K 字符 (按 String.length 字符数截断,
-  /// 与字节数不完全等价 — 中文 1 字符 3 字节, 实际截断量更大)
-  static const int _maxBytes = 256 * 1024;
+  /// Legacy text RPC page size, not the configurable source-preview cap.
+  static const int _firstTextPageBytes = 256 * 1024;
   bool get _isMarkdown {
     final path = _target.path.toLowerCase();
     return path.endsWith('.md') || path.endsWith('.markdown');
   }
 
   /// 超过此长度不做语法高亮 (highlight 分词 + 巨量 TextSpan 会卡帧),
-  /// 回退纯等宽文本; readTextFile 首读上限即 [_maxBytes]。
+  /// 回退纯等宽文本; readTextFile 首读上限即 [_firstTextPageBytes]。
   static const int _highlightMaxBytes = 96 * 1024;
 
   late Future<String> _future = _load();
+  late bool _showSource =
+      _kind == null ||
+      (_kind == NativePreviewKind.html &&
+          (widget.line ?? _target.line) != null);
+  bool _openingPreview = false;
+  String? _previewError;
+  bool _openedPreview = false;
+
+  static final Future<Uint8List?> _shareSymbol = _loadShareSymbol();
+
+  static Future<Uint8List?> _loadShareSymbol() async {
+    try {
+      return await iosFilePreviewChannel.invokeMethod<Uint8List>('shareSymbol');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  NativePreviewKind? get _kind => defaultTargetPlatform == TargetPlatform.iOS
+      ? nativePreviewKind(_target.path)
+      : null;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_showSource) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_showSource) _openNativePreview();
+      });
+    }
+  }
+
+  Future<void> _openNativePreview({bool external = false}) async {
+    final kind = _kind;
+    if ((!external && kind == null) || _openingPreview) return;
+    setState(() {
+      _openingPreview = true;
+      _previewError = null;
+    });
+    Directory? scratch;
+    try {
+      final isHtml = !external && kind == NativePreviewKind.html;
+      if (!mounted || (isHtml && _showSource)) return;
+      final client = ref.read(relayClientProvider);
+      if (client == null) {
+        throw const RemotePreviewException('未连接桌面端，无法读取文件');
+      }
+      final path = _target.path;
+      bool current() =>
+          mounted && identical(ref.read(relayClientProvider), client);
+      File? downloaded;
+      Object? downloadError;
+      try {
+        final directory = await Directory.systemTemp.createTemp(
+          'zcode-preview-',
+        );
+        scratch = directory;
+        final dest = File('${directory.path}/${previewBasename(path)}');
+        await downloadPreviewFile(
+          remotePath: path,
+          destination: dest,
+          isActive: current,
+          call: (method, arguments) async {
+            final response = await client.rpcCall('file', method, [arguments]);
+            if (!response.isOk) {
+              throw const RemotePreviewException('桌面端暂不能读取此文件的原始字节');
+            }
+            return response.body;
+          },
+        );
+        downloaded = dest;
+      } catch (error) {
+        if (!isHtml) rethrow;
+        downloadError = error;
+      }
+      if (!current()) return;
+
+      final String? result;
+      if (isHtml) {
+        // Prefer the complete temporary file, not the bounded text reader used
+        // by the source tab. Legacy bridges can still render intact small text.
+        String? legacyHtml;
+        if (downloaded == null) {
+          legacyHtml = await _load(legacyOnly: true);
+          if (!current()) return;
+          if (_truncatedByServer || legacyHtml.length > _firstTextPageBytes) {
+            if (downloadError is RemotePreviewException &&
+                downloadError.message.contains('32 MB')) {
+              throw downloadError;
+            }
+            throw const RemotePreviewException('桌面端未返回完整网页，无法渲染');
+          }
+          if (legacyHtml.isEmpty) {
+            throw const RemotePreviewException('文件为空');
+          }
+        }
+        result = await iosFilePreviewChannel.invokeMethod<String>('openHtml', {
+          if (downloaded != null) 'path': downloaded.path,
+          if (legacyHtml != null) 'html': legacyHtml,
+        });
+      } else if (downloaded != null) {
+        result = await iosFilePreviewChannel
+            .invokeMethod<String>(external ? 'shareFile' : 'openMedia', {
+              'path': downloaded.path,
+              if (!external) 'image': kind == NativePreviewKind.image,
+            });
+      } else {
+        throw const RemotePreviewException('原文件不可用');
+      }
+      if (!mounted) return;
+      if (result == 'back' && await Navigator.of(context).maybePop()) return;
+      if (!mounted) return;
+      setState(() {
+        _openedPreview = true;
+        if (result == 'source') _showSource = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is RemotePreviewException
+          ? e.message
+          : e is PlatformException
+          ? (e.message ?? '系统无法打开该文件')
+          : '无法打开文件，请重试';
+      setState(() => _previewError = message);
+      if (external && _showSource) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (scratch != null) {
+        try {
+          await scratch.delete(recursive: true);
+        } on FileSystemException {
+          // 系统可随时清理临时目录。
+        }
+      }
+      if (mounted) setState(() => _openingPreview = false);
+    }
+  }
+
+  Widget _nativePreviewStatus() {
+    if (_openingPreview || (!_openedPreview && _previewError == null)) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_previewError case final error?)
+            Padding(
+              padding: const EdgeInsets.all(AppSpacing.md),
+              child: Text(error, textAlign: TextAlign.center),
+            ),
+          FilledButton(
+            onPressed: () {
+              if (_kind == NativePreviewKind.html && _previewError != null) {
+                _future = _load();
+              }
+              _openNativePreview();
+            },
+            child: Text(_previewError == null ? '打开预览' : '重试'),
+          ),
+          if (_previewError != null)
+            TextButton(
+              onPressed: () => _openNativePreview(external: true),
+              child: const Text('用其他 App 打开'),
+            ),
+        ],
+      ),
+    );
+  }
+
   final ScrollController _scroll = ScrollController();
 
-  /// 服务端截断标志 (readTextFile 响应 truncated:true = 文件超 [_maxBytes],
+  /// 服务端截断标志 (readTextFile 响应 truncated:true = 文件超 [_firstTextPageBytes],
   /// 网页 bundle vIn 同语义; 内容端续读走 file/readFileRange, App 暂只提示)。
   bool _truncatedByServer = false;
 
@@ -250,27 +427,87 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   FileLinkTarget get _target =>
       parseFileLinkTarget(widget.path, workspace: widget.workspace);
 
-  /// 经 relay RPC 读远端文件 (契约: channel 'file' / readTextFile, 首读
-  /// 256KB 分页 — 对齐网页 wire {path, offset:0, length:256*1024})
-  Future<String> _load() async {
-    _truncatedByServer = false;
+  List<String> _sourcePages = const [];
+  int _activeSourcePage = 0;
+  int _relativeInitialLine = 1;
+  bool _initialJumpDone = false;
+  String _readLimitLabel = '';
+  bool _onlyFirstPage = false;
+
+  Future<String> _load({bool legacyOnly = false}) async {
     final client = ref.read(relayClientProvider);
-    if (client == null) {
-      throw Exception('未连接桌面端，无法读取文件');
+    if (client == null) throw Exception('未连接桌面端，无法读取文件');
+    final path = _target.path;
+    final units = ref.read(sourcePreviewLimitProvider);
+    bool current() =>
+        mounted && identical(ref.read(relayClientProvider), client);
+    Future<Object?> call(String method, Map<String, Object> args) async {
+      final resp = await client.rpcCall('file', method, [args]);
+      if (!resp.isOk) throw Exception(resp.errorMessage ?? '读取失败');
+      return resp.body;
     }
-    final resp = await client.rpcCall('file', 'readTextFile', [
-      {'path': _target.path, 'offset': 0, 'length': _maxBytes},
-    ]);
-    if (!resp.isOk) {
-      throw Exception(resp.errorMessage ?? '未知错误');
+
+    final body = await call('readTextFile', {
+      'path': path,
+      'offset': 0,
+      'length': _firstTextPageBytes,
+    });
+    if (body is! Map || body['content'] is! String) {
+      throw Exception('响应格式异常');
     }
-    final body = resp.body;
-    if (body is Map && body['content'] is String) {
-      if (body['truncated'] == true) _truncatedByServer = true;
-      _content = body['content'] as String;
-      return _content!;
+    var content = body['content'] as String;
+    var truncated = body['truncated'] == true;
+    var onlyFirstPage = false;
+    if (!legacyOnly && !_isMarkdown && truncated && units > 1 && current()) {
+      try {
+        final extended = await readSourcePrefix(
+          remotePath: path,
+          limit: units * kSourcePreviewChunkBytes,
+          call: call,
+          isActive: current,
+        );
+        content = extended.text;
+        truncated = extended.truncated;
+      } catch (_) {
+        // Older bridges may only support the initial text RPC.
+        onlyFirstPage = true;
+      }
     }
-    throw Exception('响应格式异常');
+    if (current()) {
+      _truncatedByServer = truncated;
+      if (!legacyOnly) {
+        _onlyFirstPage = onlyFirstPage;
+        _readLimitLabel = sourcePreviewLimitLabel(units);
+        _setSourcePages(content);
+      }
+    }
+    return content;
+  }
+
+  void _setSourcePages(String content) {
+    _sourcePages = _isMarkdown ? const [] : paginatePreviewSource(content);
+    _activeSourcePage = 0;
+    _relativeInitialLine = widget.line ?? _target.line ?? 1;
+    _initialJumpDone = false;
+    for (var i = 0; i < _sourcePages.length; i++) {
+      final lines = '\n'.allMatches(_sourcePages[i]).length;
+      if (_relativeInitialLine <= lines ||
+          (_relativeInitialLine == lines + 1 &&
+              !_sourcePages[i].endsWith('\n')) ||
+          i == _sourcePages.length - 1) {
+        _activeSourcePage = i;
+        break;
+      }
+      _relativeInitialLine -= lines;
+    }
+  }
+
+  void _selectSourcePage(int index) {
+    setState(() {
+      _activeSourcePage = index;
+      _initialJumpDone = true;
+    });
+    if (_scroll.hasClients) _scroll.jumpTo(0);
   }
 
   void _retry() {
@@ -279,16 +516,16 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
 
   /// 按初始行号跳转: 高亮视图无固定行高, 用比例估算 (line/总行数)
   void _jumpToLine() {
-    final line = widget.line;
-    if (line == null || line <= 1 || !_scroll.hasClients) return;
+    if (_initialJumpDone || _relativeInitialLine <= 1 || !_scroll.hasClients) {
+      return;
+    }
+    _initialJumpDone = true;
     final max = _scroll.position.maxScrollExtent;
-    final total = (_content?.split('\n').length ?? 0);
-    if (total <= 0 || max <= 0) return;
-    final offset = (line - 1) / total * max;
+    final total = '\n'.allMatches(_sourcePages[_activeSourcePage]).length + 1;
+    if (max <= 0) return;
+    final offset = (_relativeInitialLine - 1) / total * max;
     _scroll.jumpTo(offset.clamp(0.0, max));
   }
-
-  String? _content;
 
   @override
   void dispose() {
@@ -301,7 +538,7 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
     final theme = Theme.of(context);
     final name = _target.path.isEmpty
         ? '(未指定路径)'
-        : _target.path.split('/').last;
+        : _target.path.split(RegExp(r'[/\\]')).last;
 
     return Scaffold(
       appBar: AppBar(
@@ -310,46 +547,87 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
           onLongPress: () => _showFullPath(context),
           child: Text(name),
         ),
-      ),
-      body: FutureBuilder<String>(
-        future: _future,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snap.hasError) {
-            return _errorView(theme, '${snap.error}');
-          }
-          final content = snap.data ?? '';
-          if (content.isEmpty) {
-            return Center(
-              child: Text(
-                '(空文件)',
-                style: TextStyle(
-                  fontSize: AppTextSizes.bodySm,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+        actions: [
+          if (defaultTargetPlatform == TargetPlatform.iOS)
+            FutureBuilder<Uint8List?>(
+              future: _shareSymbol,
+              builder: (context, snapshot) {
+                final image = snapshot.data;
+                final onPressed = _openingPreview
+                    ? null
+                    : () => _openNativePreview(external: true);
+                if (image == null || image.isEmpty) {
+                  return TextButton(
+                    onPressed: onPressed,
+                    child: const Text('分享'),
+                  );
+                }
+                return IconButton(
+                  tooltip: '分享',
+                  iconSize: 19,
+                  onPressed: onPressed,
+                  icon: ImageIcon(MemoryImage(image)),
+                );
+              },
+            ),
+          if (_kind == NativePreviewKind.html)
+            IconButton(
+              tooltip: _showSource ? '预览网页' : '查看源码',
+              iconSize: 18,
+              onPressed: _openingPreview
+                  ? null
+                  : () {
+                      final wasSource = _showSource;
+                      setState(() => _showSource = !wasSource);
+                      if (wasSource) _openNativePreview();
+                    },
+              icon: Icon(
+                _showSource ? Icons.language_rounded : Icons.code_rounded,
               ),
-            );
-          }
-          return _contentView(theme, content);
-        },
+            ),
+        ],
       ),
+      body: !_showSource
+          ? _nativePreviewStatus()
+          : FutureBuilder<String>(
+              future: _future,
+              builder: (context, snap) {
+                if (snap.connectionState != ConnectionState.done) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (snap.hasError) {
+                  return _errorView(theme, '${snap.error}');
+                }
+                final content = snap.data ?? '';
+                if (content.isEmpty) {
+                  return Center(
+                    child: Text(
+                      '(空文件)',
+                      style: TextStyle(
+                        fontSize: AppTextSizes.bodySm,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  );
+                }
+                return _contentView(theme, content);
+              },
+            ),
     );
   }
 
   /// 正文: 语法高亮 (扩展名映射语言) + 横向滚动; 超长回退纯文本。
   Widget _contentView(ThemeData theme, String content) {
     if (_isMarkdown) return _markdownView(theme, content);
-    var text = content;
-    var truncated = _truncatedByServer;
-    if (text.length > _maxBytes) {
-      text = text.substring(0, _maxBytes);
-      truncated = true;
+    final text = _sourcePages.isEmpty
+        ? content
+        : _sourcePages[_activeSourcePage];
+    final truncated = _truncatedByServer;
+    if (_sourcePages.isNotEmpty && !_initialJumpDone) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _jumpToLine();
+      });
     }
-    // 内容落地后跳初始行 (每帧调度幂等, 无副作用)
-    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToLine());
-
     final isDark = theme.brightness == Brightness.dark;
     final lang = text.length <= _highlightMaxBytes
         ? codeLangOf(_target.path)
@@ -366,13 +644,34 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
               horizontal: AppSpacing.md,
               vertical: AppSpacing.sm,
             ),
-            child: const Text(
-              '文件过大，仅显示前 256KB',
-              style: TextStyle(
+            child: Text(
+              _onlyFirstPage
+                  ? '桌面端只返回了首段源码'
+                  : '已显示前 $_readLimitLabel 源码，可在设置中调整上限',
+              style: const TextStyle(
                 fontSize: AppTextSizes.caption,
                 color: AppColors.warning,
               ),
             ),
+          ),
+        if (_sourcePages.length > 1)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TextButton(
+                onPressed: _activeSourcePage > 0
+                    ? () => _selectSourcePage(_activeSourcePage - 1)
+                    : null,
+                child: const Text('上一页'),
+              ),
+              Text('${_activeSourcePage + 1} / ${_sourcePages.length}'),
+              TextButton(
+                onPressed: _activeSourcePage + 1 < _sourcePages.length
+                    ? () => _selectSourcePage(_activeSourcePage + 1)
+                    : null,
+                child: const Text('下一页'),
+              ),
+            ],
           ),
         Expanded(
           child: lang != null
@@ -406,9 +705,9 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
   /// 行号跳转对 md 视图禁用 (渲染后行高不等, 行号估算无意义)。
   Widget _markdownView(ThemeData theme, String content) {
     var text = content;
-    var truncated = false;
-    if (text.length > _maxBytes) {
-      text = text.substring(0, _maxBytes);
+    var truncated = _truncatedByServer;
+    if (text.length > _firstTextPageBytes) {
+      text = text.substring(0, _firstTextPageBytes);
       truncated = true;
     }
     final segments = splitMarkdownSegments(text);

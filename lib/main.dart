@@ -83,6 +83,12 @@ void main() async {
     ProviderScope(
       overrides: [
         themeModeProvider.overrideWith((ref) => initialThemeMode),
+        autoExpandExecutionProvider.overrideWith(
+          (ref) => autoExpandExecutionFromPrefs(prefs),
+        ),
+        sourcePreviewLimitProvider.overrideWith(
+          (ref) => sourcePreviewUnitsFromPrefs(prefs),
+        ),
         pipLinesProvider.overrideWith((ref) => initialPipLines),
         pipSizeStepProvider.overrideWith((ref) => initialPipSizeStep),
         pipAutoOpenProvider.overrideWith((ref) => initialPipAutoOpen),

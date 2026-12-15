@@ -34,12 +34,16 @@ echo "▸ 版本 ${VER} → 名称「${DISPLAY}」 id ${BUNDLE_ID} (覆盖安装
 
 # ── 2. 注入工程 (幂等: 兼容裸 id 和已带版本后缀的 id) ─────────
 PBXP=ios/Runner.xcodeproj/project.pbxproj
+# 可复现同一版构建号；只在工程已对齐当前发行版本时沿用数值。
+STAMP=$(awk '/MARKETING_VERSION = / {gsub(/;/, "", $3); print $3; exit}' "$PBXP")
+BUILD=$(awk '/CURRENT_PROJECT_VERSION = / {gsub(/;/, "", $3); print $3; exit}' "$PBXP")
+if [[ "$STAMP" != "$VER" || ! "$BUILD" =~ ^[0-9]+$ ]]; then BUILD="$VER"; fi
 # Runner 三处: 匹配 ai.zcode.zcodeapp; 或 ai.zcode.zcodeapp.v…; (不碰 RunnerTests/.widgets)
 sed -E -i '' \
   -e "s/PRODUCT_BUNDLE_IDENTIFIER = ai\.zcode\.zcodeapp(\.v[0-9_]+)?;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" \
   -e "s/PRODUCT_BUNDLE_IDENTIFIER = ai\.zcode\.zcodeapp(\.v[0-9_]+)?\.widgets;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.widgets;/g" \
   -e "s/MARKETING_VERSION = [0-9.]+;/MARKETING_VERSION = ${VER};/g" \
-  -e "s/CURRENT_PROJECT_VERSION = [0-9.]+;/CURRENT_PROJECT_VERSION = ${VER};/g" \
+  -e "s/CURRENT_PROJECT_VERSION = [0-9.]+;/CURRENT_PROJECT_VERSION = ${BUILD};/g" \
   "$PBXP"
 # 显示名 (plist 一律 python, 本机 plutil -extract json 会写回源文件!)
 python3 - "$DISPLAY" <<'PY'
@@ -53,7 +57,7 @@ echo "▸ 工程注入完成"
 
 # ── 3. 构建 (完整日志落 build/ios-build.log, 失败时回显尾部) ─
 mkdir -p build
-if ! "$FLUTTER" build ios --release --no-codesign > build/ios-build.log 2>&1; then
+if ! "$FLUTTER" build ios --release --no-codesign --build-name="$VER" --build-number="$BUILD" > build/ios-build.log 2>&1; then
   tail -40 build/ios-build.log
   echo "❌ 构建失败, 完整日志: build/ios-build.log"
   exit 1

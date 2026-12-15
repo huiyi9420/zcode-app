@@ -66,7 +66,8 @@ final networkInfoProvider =
           logger.i('[Network] 网络已恢复: $results');
           // 网络恢复 → 清退避并立即重连 (否则要等完整退避阶梯, 体感「等半天」)
           unawaited(
-            ref.read(relayClientProvider)?.onNetworkRestored() ?? Future.value(),
+            ref.read(relayClientProvider)?.onNetworkRestored() ??
+                Future.value(),
           );
         }
         // 在线状态下接口切换 (wifi↔蜂窝) 也探活一次, 半开连接不必等心跳超时
@@ -102,6 +103,34 @@ final themeModeProvider = StateProvider<ThemeMode>((ref) => ThemeMode.dark);
 
 /// SharedPreferences 中存储的主题字符串 key
 const kThemeModePrefKey = 'themeMode';
+
+/// 自动展开正在执行的过程，默认关闭，仅影响本机显示。
+const kAutoExpandExecutionPrefKey = 'autoExpandExecution';
+final autoExpandExecutionProvider = StateProvider<bool>((ref) => false);
+bool autoExpandExecutionFromPrefs(SharedPreferences prefs) =>
+    prefs.get(kAutoExpandExecutionPrefKey) == true;
+
+/// The slider uses quarter-MiB steps up to five MiB.
+const kSourcePreviewLimitPrefKey = 'sourcePreviewLimitUnits';
+const kSourcePreviewChunkBytes = 256 * 1024;
+const kSourcePreviewMaxUnits = 20;
+const kSourcePreviewDefaultUnits = 4;
+final sourcePreviewLimitProvider = StateProvider<int>(
+  (ref) => kSourcePreviewDefaultUnits,
+);
+
+int sourcePreviewUnitsFromPrefs(SharedPreferences prefs) {
+  final stored = prefs.get(kSourcePreviewLimitPrefKey);
+  return stored is int
+      ? stored.clamp(1, kSourcePreviewMaxUnits)
+      : kSourcePreviewDefaultUnits;
+}
+
+String sourcePreviewLimitLabel(int units) {
+  if (units < 4) return '${units * 256} KB';
+  final mb = (units / 4).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  return '$mb MB';
+}
 
 /// 屏幕常亮开关 (会话进行中不熄屏)。默认关。
 /// 初始值在 main() 中根据 SharedPreferences 持久化数据 override;
@@ -1151,7 +1180,9 @@ class GlmQuotaNotifier extends StateNotifier<AsyncValue<GlmQuota?>> {
                   ? sessionQuota.copyWith(source: 'session')
                   : sessionQuota,
             );
-            appLog.d('[GLM] 会话 RPC 配额查询成功: ${sessionQuota.tiers.length} 个 tier');
+            appLog.d(
+              '[GLM] 会话 RPC 配额查询成功: ${sessionQuota.tiers.length} 个 tier',
+            );
             return;
           }
           appLog.d('[GLM] 会话 RPC 不可用, 回退另一来源');

@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'workflow_runs.dart';
+
 /// V4 Frame — 服务器推送的基本单位
 ///
 /// 通过 onDynamicConversationFrame (zcode-agent channel, listen) 接收。
@@ -100,6 +102,7 @@ sealed class V4Delta {
       'row.upserted' => V4RowUpserted.fromJson(j),
       'row.removed' => V4RowRemoved.fromJson(j),
       'row.delta' => V4RowDeltaOp.fromJson(j),
+      'workflowRun.updated' || 'workflowRun.removed' => V4WorkflowDelta(j),
       'state.updated' => V4StateUpdated.fromJson(j),
       'session.upserted' => V4SessionUpserted.fromJson(j),
       'session.removed' => V4SessionRemoved.fromJson(j),
@@ -177,6 +180,11 @@ class V4ConfigUpdated extends V4Delta {
       V4ConfigUpdated(j['config'] as Map<String, dynamic>? ?? {});
 }
 
+class V4WorkflowDelta extends V4Delta {
+  final Map<String, dynamic> raw;
+  const V4WorkflowDelta(this.raw);
+}
+
 class V4UnknownDelta extends V4Delta {
   final String op;
   final Map<String, dynamic> raw;
@@ -203,6 +211,7 @@ class V4ConversationSnapshot {
   final List<V4PendingInteraction> pendingInteractions;
   final List<V4BackgroundWork> backgroundWorks;
   final V4Subagents? subagents;
+  final WorkflowRuns workflowRuns;
   final V4Queue queue;
   final Map<String, dynamic> raw;
 
@@ -222,6 +231,7 @@ class V4ConversationSnapshot {
     this.pendingInteractions = const [],
     this.backgroundWorks = const [],
     this.subagents,
+    this.workflowRuns = const WorkflowRuns(),
     this.queue = const V4Queue(),
     this.raw = const {},
   });
@@ -263,6 +273,7 @@ class V4ConversationSnapshot {
       subagents: j['subagents'] is Map
           ? V4Subagents.fromJson(j['subagents'] as Map<String, dynamic>)
           : null,
+      workflowRuns: WorkflowRuns.fromJson(j['workflowRuns']),
       raw: j,
     );
   }
@@ -558,20 +569,19 @@ class V4FileChangeItem {
     this.patches = const [],
   });
 
-  factory V4FileChangeItem.fromJson(Map<String, dynamic> j) =>
-      V4FileChangeItem(
-        path: j['path'] as String? ?? '',
-        additions: (j['additions'] as num?)?.toInt() ?? 0,
-        deletions: (j['deletions'] as num?)?.toInt() ?? 0,
-        writeCount: (j['writeCount'] as num?)?.toInt() ?? 0,
-        toolNames: (j['toolNames'] as List<dynamic>? ?? [])
-            .map((e) => e.toString())
-            .toList(),
-        patches: (j['patches'] as List<dynamic>? ?? [])
-            .whereType<Map>()
-            .map((e) => V4DiffHunk.fromJson(Map<String, dynamic>.from(e)))
-            .toList(),
-      );
+  factory V4FileChangeItem.fromJson(Map<String, dynamic> j) => V4FileChangeItem(
+    path: j['path'] as String? ?? '',
+    additions: (j['additions'] as num?)?.toInt() ?? 0,
+    deletions: (j['deletions'] as num?)?.toInt() ?? 0,
+    writeCount: (j['writeCount'] as num?)?.toInt() ?? 0,
+    toolNames: (j['toolNames'] as List<dynamic>? ?? [])
+        .map((e) => e.toString())
+        .toList(),
+    patches: (j['patches'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => V4DiffHunk.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+  );
 
   /// 从 conversationFileChangesV4 结果 Map 解析 items (容错: 形状不对返回空)
   static List<V4FileChangeItem> listFromResult(Map<String, dynamic> result) {
@@ -1291,6 +1301,7 @@ class V4BackgroundWork {
   final String title;
   final String status; // running|resultPending|failed|cancelled
   final DateTime startedAt;
+  final bool blocked;
 
   /// 子会话 id (kind=='subagent' 时有值, 用于关联子会话)
   final String? childSessionId;
@@ -1302,6 +1313,7 @@ class V4BackgroundWork {
     this.status = 'running',
     required this.startedAt,
     this.childSessionId,
+    this.blocked = false,
   });
 
   factory V4BackgroundWork.fromJson(Map<String, dynamic> j) => V4BackgroundWork(
@@ -1310,21 +1322,51 @@ class V4BackgroundWork {
     title: j['title'] as String? ?? '',
     status: j['status'] as String? ?? 'running',
     childSessionId: j['childSessionId'] as String?,
+    blocked: j['blocked'] == true,
     startedAt: j['startedAt'] != null
         ? DateTime.fromMillisecondsSinceEpoch(j['startedAt'] as int)
         : DateTime.now(),
   );
 }
 
+/// Running agent summary from the official V4 projection, independent of the
+/// paginated message window.
+class V4RunningSubagent {
+  final String childSessionId;
+  final String type;
+  final String title;
+  final String status;
+
+  const V4RunningSubagent({
+    required this.childSessionId,
+    this.type = '',
+    this.title = '',
+    this.status = 'running',
+  });
+
+  factory V4RunningSubagent.fromJson(Map<String, dynamic> j) =>
+      V4RunningSubagent(
+        childSessionId: j['childSessionId'] is String
+            ? j['childSessionId'] as String
+            : '',
+        type: j['subagentType'] is String ? j['subagentType'] as String : '',
+        title: j['title'] is String ? j['title'] as String : '',
+        status: j['status'] == 'blocked' ? 'blocked' : 'running',
+      );
+}
+
 class V4Subagents {
   final int revision;
   final List<String> childSessionIds;
   final int endedTotal;
+  // null = legacy bridge omitted the projection; [] is an authoritative empty list.
+  final List<V4RunningSubagent>? running;
 
   V4Subagents({
     this.revision = 0,
     this.childSessionIds = const [],
     this.endedTotal = 0,
+    this.running,
   });
 
   factory V4Subagents.fromJson(Map<String, dynamic> j) => V4Subagents(
@@ -1333,5 +1375,15 @@ class V4Subagents {
         .map((e) => e.toString())
         .toList(),
     endedTotal: (j['endedTotal'] as num?)?.toInt() ?? 0,
+    running: j['running'] is List
+        ? (j['running'] as List)
+              .whereType<Map>()
+              .map(
+                (raw) =>
+                    V4RunningSubagent.fromJson(Map<String, dynamic>.from(raw)),
+              )
+              .where((agent) => agent.childSessionId.isNotEmpty)
+              .toList(growable: false)
+        : null,
   );
 }

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:convert';
 
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -39,6 +40,10 @@ class SettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+  bool _savingAutoExpandExecution = false;
+  double? _draftSourceLimit;
+  bool _savingSourceLimit = false;
+
   @override
   void initState() {
     super.initState();
@@ -56,11 +61,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         .catchError((_) {}); // 偏好读取失败保持默认开
   }
 
+  late final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final session = ref.watch(sessionProvider);
     final connectionAsync = ref.watch(relayConnectionStateProvider);
+
+    final sourceLimit =
+        _draftSourceLimit ?? ref.watch(sourcePreviewLimitProvider).toDouble();
+    final sourceLimitLabel = sourcePreviewLimitLabel(sourceLimit.round());
 
     final user = session.valueOrNull;
     final userName = user?.deviceName ?? '未登录';
@@ -260,6 +271,45 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         value: themeModeLabel(ref.watch(themeModeProvider)),
                         onTap: () => _showThemePicker(context, ref),
                       ),
+                      _SettingsRow(
+                        icon: Icons.psychology_outlined,
+                        title: '自动展开执行过程',
+                        subtitle: '默认折叠思考和工具调用，点工作状态即可展开',
+                        trailing: Switch.adaptive(
+                          value: ref.watch(autoExpandExecutionProvider),
+                          onChanged: _savingAutoExpandExecution
+                              ? null
+                              : _applyAutoExpandExecution,
+                        ),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.description_outlined,
+                        title: '源码预览上限',
+                        subtitle: '只影响源码查看，不限制网页预览',
+                        value: sourceLimitLabel,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: AppSpacing.lg,
+                        ),
+                        child: Semantics(
+                          label: '源码预览上限',
+                          child: Slider.adaptive(
+                            min: 1,
+                            max: kSourcePreviewMaxUnits.toDouble(),
+                            divisions: kSourcePreviewMaxUnits - 1,
+                            label: sourceLimitLabel,
+                            value: sourceLimit,
+                            onChanged: _savingSourceLimit
+                                ? null
+                                : (value) =>
+                                      setState(() => _draftSourceLimit = value),
+                            onChangeEnd: _savingSourceLimit
+                                ? null
+                                : _applySourcePreviewLimit,
+                          ),
+                        ),
+                      ),
                       if (Platform.isAndroid)
                         _SettingsRow(
                           icon: Icons.picture_in_picture_alt_outlined,
@@ -322,12 +372,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 _SettingsCard(
                   child: Column(
                     children: [
-                      FutureBuilder<String>(
-                        future: UpdateService.localVersion(),
+                      FutureBuilder<PackageInfo>(
+                        future: _packageInfo,
                         builder: (_, snap) => _SettingsRow(
                           icon: Icons.info_outline,
                           title: '版本',
-                          value: 'v${snap.data ?? '…'}',
+                          value: snap.data == null
+                              ? '…'
+                              : 'v${snap.data!.version} (${snap.data!.buildNumber})',
                         ),
                       ),
                       if (Platform.isAndroid)
@@ -731,6 +783,53 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kKeepScreenOnPrefKey, enabled);
     await DisplayService.setKeepScreenOn(enabled);
+  }
+
+  Future<void> _applySourcePreviewLimit(double value) async {
+    final units = value.round().clamp(1, kSourcePreviewMaxUnits);
+    setState(() {
+      _draftSourceLimit = units.toDouble();
+      _savingSourceLimit = true;
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setInt(kSourcePreviewLimitPrefKey, units)) {
+        throw StateError('setting not saved');
+      }
+      if (mounted) ref.read(sourcePreviewLimitProvider.notifier).state = units;
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存源码预览上限，请重试')));
+      }
+    } finally {
+      if (mounted)
+        setState(() {
+          _draftSourceLimit = null;
+          _savingSourceLimit = false;
+        });
+    }
+  }
+
+  Future<void> _applyAutoExpandExecution(bool enabled) async {
+    setState(() => _savingAutoExpandExecution = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setBool(kAutoExpandExecutionPrefKey, enabled)) {
+        throw StateError('setting not saved');
+      }
+      if (mounted)
+        ref.read(autoExpandExecutionProvider.notifier).state = enabled;
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存该设置，请重试')));
+      }
+    } finally {
+      if (mounted) setState(() => _savingAutoExpandExecution = false);
+    }
   }
 
   /// 应用提示音: 更新 provider 状态 + 持久化

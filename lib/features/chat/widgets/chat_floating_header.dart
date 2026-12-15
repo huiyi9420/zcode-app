@@ -48,6 +48,8 @@ class ChatFloatingHeader extends StatelessWidget
   /// 更多菜单 → 完整用量详情 (iOS 灵动岛数据在 App 内的入口;
   /// null = 不显示菜单项 — Android 头部胶囊已可点开)
   final Future<void> Function()? onOpenUsage;
+  final Future<void> Function()? onOpenActivity;
+  final VoidCallback? onOpenWorkflows;
 
   /// iOS 状态栏带能量条数据 (围绕硬件灵动岛两侧显示; null = 不显示能量带)
   final IslandGaugeData? islandGauge;
@@ -64,6 +66,8 @@ class ChatFloatingHeader extends StatelessWidget
     this.onOpenFileTree,
     required this.onOpenSettings,
     this.onOpenUsage,
+    this.onOpenActivity,
+    this.onOpenWorkflows,
     this.islandGauge,
   });
 
@@ -127,7 +131,7 @@ class ChatFloatingHeader extends StatelessWidget
   /// 「右下环抱」弧段 = 套餐 5h 余量 (带百分比), 两段合计覆盖整圈 → 视觉上
   /// 把整个岛包起来。岛尺寸 ≈126×37pt、上沿距屏 11pt (14 Pro~15 Pro 实测,
   /// 苹果无官方常量 — 按 DynamicIslandUtilities 的行业做法计算)。
-  /// 点击环带 → 完整用量明细。头部实底不透明。App 退后台/锁屏后, 系统
+  /// 点击环带 → 任务概览，长按 → 用量明细。头部实底不透明。App 退后台/锁屏后, 系统
   /// 灵动岛 (Live Activity) 自动接管 — Apple 无「前台向岛渲染」的 API。
   Widget _buildIOSBar(BuildContext context, bool isDark) {
     final theme = Theme.of(context);
@@ -146,13 +150,16 @@ class ChatFloatingHeader extends StatelessWidget
           // 岛带本身占满状态栏带 (height: padTop); iPad/无数据隐藏时必须
           // 补等高占位 — 否则 Column start 对齐把菜单行顶到 y=0, 与
           // 状态栏 (iPad 仍有时间/电池) 重叠, 触达目标被系统 UI 压住。
-          if (gauge != null && !isPad)
-            _IslandBand(
+          if (gauge != null &&
+              !isPad &&
+              IslandMetricsService.resolve(padTop) != null)
+            ChatIslandBand(
               key: const ValueKey('chatHeaderIslandBand'),
               padTop: padTop,
               gauge: gauge,
               isDark: isDark,
               onOpenUsage: onOpenUsage,
+              onOpenActivity: onOpenActivity,
             )
           else
             SizedBox(height: padTop),
@@ -201,9 +208,7 @@ class ChatFloatingHeader extends StatelessWidget
                             fontSize: AppTextSizes.caption,
                             fontFamily: kMonoFont,
                             color: inkColor.withValues(alpha: 0.75),
-                            fontFeatures: const [
-                              FontFeature.tabularFigures(),
-                            ],
+                            fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
                       ),
@@ -267,22 +272,91 @@ class ChatFloatingHeader extends StatelessWidget
     );
     final inkColor = isDark ? const Color(0xFFF7F8F8) : Colors.black;
     return SafeArea(
-        bottom: false,
-        child: SizedBox(
-          height: barHeight,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                // 左圆钮: 菜单 (= 打开会话列表抽屉); 48×48 正圆
+      bottom: false,
+      child: SizedBox(
+        height: barHeight,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              // 左圆钮: 菜单 (= 打开会话列表抽屉); 48×48 正圆
+              _GlassPill(
+                key: const ValueKey('chatHeaderPillLeft'),
+                bg: bg,
+                child: IconButton(
+                  icon: Icon(Icons.menu, size: 22, color: inkColor),
+                  tooltip: '会话列表',
+                  onPressed: onMenuTap,
+                  style: IconButton.styleFrom(
+                    foregroundColor: inkColor,
+                    minimumSize: const Size(48, 48),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              // 中间胶囊: 会话信息卡片 (标题 + 上下文/用量状态行)。
+              // 贴左侧排列: Expanded 吃掉全部剩余空间, Align 让卡片在
+              // 剩余空间内贴左且宽度贴内容 — 空隙只会出现在卡片与右圆钮
+              // 之间 (Flexible+Spacer 的组合会把没用完的弹性配额堆到行尾,
+              // 右圆钮就悬在半路了); 超长标题被钳到可用宽后省略。
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _GlassPill(
+                    key: const ValueKey('chatHeaderPillCenter'),
+                    bg: bg,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 2,
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: AppTextSizes.titleSm,
+                              fontWeight: FontWeight.w600,
+                              height: 1.15, // 收紧行高, 两行内容塞进 48 高
+                              color: inkColor,
+                            ),
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (contextIndicator != null) ...[
+                                contextIndicator!,
+                                const SizedBox(width: 6),
+                              ],
+                              if (usagePill != null) usagePill!,
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              // Git 工具入口胶囊 (null 不占位); 48×48 正圆
+              if (onOpenGit != null) ...[
                 _GlassPill(
-                  key: const ValueKey('chatHeaderPillLeft'),
                   bg: bg,
                   child: IconButton(
-                    icon: Icon(Icons.menu, size: 22, color: inkColor),
-                    tooltip: '会话列表',
-                    onPressed: onMenuTap,
+                    icon: Icon(
+                      Icons.account_tree_outlined,
+                      size: 20,
+                      color: inkColor,
+                    ),
+                    tooltip: 'Git 工具',
+                    onPressed: onOpenGit,
                     style: IconButton.styleFrom(
                       foregroundColor: inkColor,
                       minimumSize: const Size(48, 48),
@@ -292,100 +366,31 @@ class ChatFloatingHeader extends StatelessWidget
                   ),
                 ),
                 const SizedBox(width: 12),
-                // 中间胶囊: 会话信息卡片 (标题 + 上下文/用量状态行)。
-                // 贴左侧排列: Expanded 吃掉全部剩余空间, Align 让卡片在
-                // 剩余空间内贴左且宽度贴内容 — 空隙只会出现在卡片与右圆钮
-                // 之间 (Flexible+Spacer 的组合会把没用完的弹性配额堆到行尾,
-                // 右圆钮就悬在半路了); 超长标题被钳到可用宽后省略。
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: _GlassPill(
-                      key: const ValueKey('chatHeaderPillCenter'),
-                      bg: bg,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 2,
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: AppTextSizes.titleSm,
-                                fontWeight: FontWeight.w600,
-                                height: 1.15, // 收紧行高, 两行内容塞进 48 高
-                                color: inkColor,
-                              ),
-                            ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (contextIndicator != null) ...[
-                                  contextIndicator!,
-                                  const SizedBox(width: 6),
-                                ],
-                                if (usagePill != null) usagePill!,
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                // Git 工具入口胶囊 (null 不占位); 48×48 正圆
-                if (onOpenGit != null) ...[
-                  _GlassPill(
-                    bg: bg,
-                    child: IconButton(
-                      icon: Icon(
-                        Icons.account_tree_outlined,
-                        size: 20,
-                        color: inkColor,
-                      ),
-                      tooltip: 'Git 工具',
-                      onPressed: onOpenGit,
-                      style: IconButton.styleFrom(
-                        foregroundColor: inkColor,
-                        minimumSize: const Size(48, 48),
-                        padding: EdgeInsets.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-                // 右圆钮: 更多菜单; 48×48 正圆
-                _GlassPill(
-                  key: const ValueKey('chatHeaderPillRight'),
-                  bg: bg,
-                  child: IconButton(
-                    icon: Icon(
-                      Icons.more_horiz_rounded,
-                      size: 20,
-                      color: inkColor,
-                    ),
-                    tooltip: '更多',
-                    onPressed: () => _openMoreMenu(context),
-                    style: IconButton.styleFrom(
-                      foregroundColor: inkColor,
-                      minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                  ),
-                ),
               ],
-            ),
+              // 右圆钮: 更多菜单; 48×48 正圆
+              _GlassPill(
+                key: const ValueKey('chatHeaderPillRight'),
+                bg: bg,
+                child: IconButton(
+                  icon: Icon(
+                    Icons.more_horiz_rounded,
+                    size: 20,
+                    color: inkColor,
+                  ),
+                  tooltip: '更多',
+                  onPressed: () => _openMoreMenu(context),
+                  style: IconButton.styleFrom(
+                    foregroundColor: inkColor,
+                    minimumSize: const Size(48, 48),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
+      ),
     );
   }
 
@@ -396,7 +401,8 @@ class ChatFloatingHeader extends StatelessWidget
       context: context,
       constraints: BoxConstraints(
         maxWidth: 640,
-        minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+        minHeight:
+            MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
       ),
       showDragHandle: true,
       backgroundColor: Color.alphaBlend(
@@ -439,6 +445,24 @@ class ChatFloatingHeader extends StatelessWidget
                   onTap: () {
                     Navigator.pop(ctx);
                     onOpenPip!();
+                  },
+                ),
+              if (onOpenWorkflows != null)
+                ListTile(
+                  leading: const Icon(Icons.hub_outlined),
+                  title: const Text('工作流与历史'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    onOpenWorkflows!();
+                  },
+                ),
+              if (onOpenActivity != null)
+                ListTile(
+                  leading: const Icon(Icons.monitor_heart_outlined),
+                  title: const Text('任务概览'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    onOpenActivity!();
                   },
                 ),
               if (onOpenUsage != null)
@@ -522,7 +546,7 @@ class IslandGaugeData {
   });
 }
 
-/// 岛环描边宽 (pt) — painter 几何与 _IslandBand 定位偏移共用, 改一处须同步
+/// 岛环描边宽 (pt) — painter 几何与 ChatIslandBand 定位偏移共用, 改一处须同步
 /// (画布定位 = 环左上角 - ringGap - 描边宽; 画布尺寸 = 环 + 描边宽*2)
 const double _kIslandRingStroke = 3;
 
@@ -592,10 +616,7 @@ class _IslandRingPainter extends CustomPainter {
     canvas.drawPath(track, trackPaint);
     // 上环抱: 轨道前半 (左中→顶→右中), 长度随上下文水位
     if (ctxRatio > 0) {
-      canvas.drawPath(
-        metric.extractPath(0, half * ctxRatio),
-        ctxPaint,
-      );
+      canvas.drawPath(metric.extractPath(0, half * ctxRatio), ctxPaint);
     }
     // 右下环抱: 轨道后半 (右中→底→左中), 长度随套餐水位
     if (quotaRatio > 0) {
@@ -618,25 +639,27 @@ class _IslandRingPainter extends CustomPainter {
 /// iOS 状态栏带: 围绕硬件灵动岛的包抱环 + 原生风格交互。
 /// 按下 → 环放大 1.12 倍 (触觉反馈, 模拟系统岛按下的展开感);
 /// 松开 → 弹出完整用量明细, 明细关闭后环缩回。
-class _IslandBand extends StatefulWidget {
+class ChatIslandBand extends StatefulWidget {
   final double padTop;
   final IslandGaugeData gauge;
   final bool isDark;
   final Future<void> Function()? onOpenUsage;
+  final Future<void> Function()? onOpenActivity;
 
-  const _IslandBand({
+  const ChatIslandBand({
     super.key,
     required this.padTop,
     required this.gauge,
     required this.isDark,
     this.onOpenUsage,
+    this.onOpenActivity,
   });
 
   @override
-  State<_IslandBand> createState() => _IslandBandState();
+  State<ChatIslandBand> createState() => _ChatIslandBandState();
 }
 
-class _IslandBandState extends State<_IslandBand>
+class _ChatIslandBandState extends State<ChatIslandBand>
     with SingleTickerProviderStateMixin {
   late final AnimationController _expand = AnimationController(
     vsync: this,
@@ -644,9 +667,10 @@ class _IslandBandState extends State<_IslandBand>
     reverseDuration: AppDur.fast,
   );
 
-  late final Animation<double> _scale = Tween(begin: 1.0, end: 1.12).animate(
-    CurvedAnimation(parent: _expand, curve: AppEase.out),
-  );
+  late final Animation<double> _scale = Tween(
+    begin: 1.0,
+    end: 1.12,
+  ).animate(CurvedAnimation(parent: _expand, curve: AppEase.out));
 
   void _collapse() {
     if (_expand.isAnimating || _expand.value > 0) {
@@ -654,9 +678,16 @@ class _IslandBandState extends State<_IslandBand>
     }
   }
 
-  Future<void> _openDetails() async {
-    await widget.onOpenUsage?.call();
-    if (mounted) _collapse();
+  bool _presenting = false;
+  Future<void> _open(Future<void> Function()? action) async {
+    if (_presenting) return;
+    _presenting = true;
+    try {
+      await action?.call();
+    } finally {
+      _presenting = false;
+      if (mounted) _collapse();
+    }
   }
 
   @override
@@ -676,59 +707,75 @@ class _IslandBandState extends State<_IslandBand>
         width: double.infinity,
         child: LayoutBuilder(
           builder: (context, box) {
-              // 岛几何: 按机型运行时解析 (iPhone 18 Pro 系岛宽 94.67pt,
-              // 14Pro~17 为 125.33pt; 岛高 36.67、岛顶由安全区反推)。
-              // 旧版写死 126×37/上沿 11 在 18 Pro Max 上环会外扩 30pt 飘出岛外。
-              final m = IslandMetricsService.resolve(widget.padTop);
-              final islandW = m?.width ?? IslandMetrics.wideIslandWidth;
-              final islandH = m?.height ?? IslandMetrics.islandHeight;
-              final islandTop =
-                  m?.top ?? (widget.padTop - IslandMetrics.gapBelowIsland - islandH);
-              // 环带间距 -1.5: 可见间隙 = ringGap + 4.5 (描边半宽+定位偏移) → 3pt 吸附
-              const ringGap = -1.5;
-              final ringW = islandW + ringGap * 2;
-              final ringH = islandH + ringGap * 2;
-              final side = (box.maxWidth - islandW) / 2; // 岛侧可用宽
-              return Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  // 整环: 胶囊轨道 + 两段能量弧 (上环抱/右下环抱)
-                  Positioned(
-                    left: side - ringGap - _kIslandRingStroke,
-                    top: islandTop - ringGap - _kIslandRingStroke,
-                    child: CustomPaint(
-                      size: Size(
-                        ringW + _kIslandRingStroke * 2,
-                        ringH + _kIslandRingStroke * 2,
+            // 岛几何: 按机型运行时解析 (iPhone 18 Pro 系岛宽 94.67pt,
+            // 14Pro~17 为 125.33pt; 岛高 36.67、岛顶由安全区反推)。
+            // 旧版写死 126×37/上沿 11 在 18 Pro Max 上环会外扩 30pt 飘出岛外。
+            final m = IslandMetricsService.resolve(widget.padTop);
+            final islandW = m?.width ?? IslandMetrics.wideIslandWidth;
+            final islandH = m?.height ?? IslandMetrics.islandHeight;
+            final islandTop =
+                m?.top ??
+                (widget.padTop - IslandMetrics.gapBelowIsland - islandH);
+            // 环带间距 -1.5: 可见间隙 = ringGap + 4.5 (描边半宽+定位偏移) → 3pt 吸附
+            const ringGap = -1.5;
+            final ringW = islandW + ringGap * 2;
+            final ringH = islandH + ringGap * 2;
+            final side = (box.maxWidth - islandW) / 2; // 岛侧可用宽
+            return Stack(
+              clipBehavior: Clip.none,
+              children: [
+                // 整环: 胶囊轨道 + 两段能量弧 (上环抱/右下环抱)
+                Positioned(
+                  left: side - ringGap - _kIslandRingStroke,
+                  top: islandTop - ringGap - _kIslandRingStroke,
+                  child: CustomPaint(
+                    size: Size(
+                      ringW + _kIslandRingStroke * 2,
+                      ringH + _kIslandRingStroke * 2,
+                    ),
+                    painter: _IslandRingPainter(
+                      ctxRatio: gauge.ctxRatio.clamp(0.0, 1.0),
+                      quotaRatio: gauge.quotaRatio.clamp(0.0, 1.0),
+                      ctxColor: ChatFloatingHeader._ctxGaugeColor(
+                        gauge.ctxRatio,
                       ),
-                      painter: _IslandRingPainter(
-                        ctxRatio: gauge.ctxRatio.clamp(0.0, 1.0),
-                        quotaRatio: gauge.quotaRatio.clamp(0.0, 1.0),
-                        ctxColor: ChatFloatingHeader._ctxGaugeColor(gauge.ctxRatio),
-                        quotaColor: ChatFloatingHeader._quotaGaugeColor(gauge.quotaRatio),
-                        isDark: isDark,
+                      quotaColor: ChatFloatingHeader._quotaGaugeColor(
+                        gauge.quotaRatio,
                       ),
+                      isDark: isDark,
                     ),
                   ),
-                  // 岛触控层: 手势精确覆盖硬件岛矩形 (环太细按不中; App 前台
-                  // 时系统不拦截岛区触摸, 按住岛 → 环放大+触觉反馈, 松开出明细)
-                  Positioned(
-                    left: (box.maxWidth - islandW) / 2,
-                    top: islandTop,
-                    width: islandW,
-                    height: islandH,
+                ),
+                // 岛触控层: 手势精确覆盖硬件岛矩形 (环太细按不中; App 前台
+                // 时系统不拦截岛区触摸, 按住岛 → 环放大+触觉反馈, 松开出明细)
+                Positioned(
+                  left: (box.maxWidth - islandW) / 2,
+                  top: islandTop,
+                  width: islandW,
+                  height: islandH,
+                  child: Semantics(
+                    button: true,
+                    label: '任务概览',
+                    hint: '点按看任务，长按看用量',
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTapDown: (_) {
-                        HapticFeedback.mediumImpact();
-                        _expand.forward();
+                        HapticFeedback.selectionClick();
+                        if (!MediaQuery.disableAnimationsOf(context)) {
+                          _expand.forward();
+                        }
                       },
-                      onTap: _openDetails,
+                      onTap: () =>
+                          _open(widget.onOpenActivity ?? widget.onOpenUsage),
+                      onLongPress: widget.onOpenUsage == null
+                          ? null
+                          : () => _open(widget.onOpenUsage),
                       onTapCancel: _collapse,
                     ),
                   ),
-                ],
-              );
+                ),
+              ],
+            );
           },
         ),
       ),

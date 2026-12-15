@@ -167,7 +167,7 @@ Future<void> showRunningWorksSheet(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
-    builder: (ctx) => _RunningWorksSheet(
+    builder: (ctx) => RunningWorksSheet(
       subagents: subagents,
       bashWorks: bashWorks,
       theme: theme,
@@ -177,14 +177,15 @@ Future<void> showRunningWorksSheet(
   );
 }
 
-class _RunningWorksSheet extends StatelessWidget {
+class RunningWorksSheet extends StatelessWidget {
   final List<SubagentPart> subagents;
   final List<V4BackgroundWork> bashWorks;
   final ThemeData theme;
   final void Function(SubagentPart part) onOpenSubagent;
   final void Function(V4BackgroundWork work) onCancelBash;
 
-  const _RunningWorksSheet({
+  const RunningWorksSheet({
+    super.key,
     required this.subagents,
     required this.bashWorks,
     required this.theme,
@@ -241,7 +242,7 @@ class _RunningWorksSheet extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      '后台运行',
+                      '活跃任务',
                       style: theme.textTheme.titleSmall?.copyWith(
                         color: theme.colorScheme.onSurface,
                         fontWeight: FontWeight.w600,
@@ -362,7 +363,10 @@ class _RunningWorksSheet extends StatelessWidget {
               ),
             ),
             const SizedBox(width: AppSpacing.sm),
-            const RunningDot(size: 6),
+            if (s.status == 'blocked')
+              Text('等待中', style: theme.textTheme.labelSmall)
+            else
+              const RunningDot(size: 6),
           ],
         ),
       ),

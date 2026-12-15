@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../core/relay/workflow_runs.dart';
 import 'dart:collection';
 import 'dart:convert';
 
@@ -511,6 +512,72 @@ List<SubagentPart> runningSubagentsIn(List<DisplayMessage> messages) => [
       if (p is SubagentPart && p.isRunning) p,
 ];
 
+/// Use the V4 projection, merge background fallback by child session ID,
+/// and consult message history only for older hosts without the projection.
+List<SubagentPart> liveSubagentsFor(ChatState state) {
+  final historical = <String, SubagentPart>{};
+  for (final msg in state.messages) {
+    for (final part in msg.parts) {
+      if (part is SubagentPart) {
+        historical[part.childSessionId ?? part.rowIdKey] = part;
+      }
+    }
+  }
+  final agents = <String, SubagentPart>{};
+  final projected = state.subagents?.running;
+  if (projected != null) {
+    for (final agent in projected) {
+      final key = agent.childSessionId;
+      final old = historical[key];
+      agents[key] = SubagentPart(
+        subagentType: agent.type.isNotEmpty
+            ? agent.type
+            : old?.subagentType ?? '子代理',
+        status: agent.status,
+        summaryText: agent.title.isNotEmpty
+            ? agent.title
+            : old?.summaryText ?? '',
+        rowIdKey: old?.rowIdKey ?? 'active_$key',
+        childSessionId: key,
+        parentToolCallId: old?.parentToolCallId,
+        children: old?.children ?? const [],
+      );
+    }
+  } else {
+    for (final entry in historical.entries) {
+      if (entry.value.isRunning || entry.value.status == 'blocked') {
+        agents[entry.key] = entry.value;
+      }
+    }
+  }
+  final works = <String, V4BackgroundWork?>{};
+  for (final work in state.backgroundWorks) {
+    final key = work.childSessionId;
+    if (work.kind != 'subagent' ||
+        work.status != 'running' ||
+        key == null ||
+        key.isEmpty)
+      continue;
+    if (works.containsKey(key)) {
+      works[key] = null;
+    } else {
+      works[key] = work;
+    }
+  }
+  for (final entry in works.entries) {
+    final work = entry.value;
+    if (work == null || agents.containsKey(entry.key)) continue;
+    agents[entry.key] = SubagentPart(
+      subagentType: '子代理',
+      status: work.blocked ? 'blocked' : 'running',
+      summaryText: work.title,
+      rowIdKey: 'active_${entry.key}',
+      childSessionId: entry.key,
+    );
+  }
+  return List.unmodifiable(agents.values);
+}
+
 /// 显示用消息
 /// 服务端排队中的消息 (任务运行中发送, state.queue.items)
 class QueuedMessage {
@@ -714,6 +781,9 @@ class ChatState {
   /// 后台工作 (V4 snapshot.backgroundWorks / state patch: bash 终端 + 子代理)。
   /// 指示条只消费 kind=='bash' 且 status=='running' 的条目。
   final List<V4BackgroundWork> backgroundWorks;
+  final V4Subagents? subagents;
+  final WorkflowRuns workflowRuns;
+  final Map<String, WorkflowRun> journalWorkflowRuns;
 
   const ChatState({
     this.messages = const [],
@@ -734,6 +804,9 @@ class ChatState {
     this.pendingPlan,
     this.queuedMessages = const [],
     this.backgroundWorks = const [],
+    this.subagents,
+    this.workflowRuns = const WorkflowRuns(),
+    this.journalWorkflowRuns = const {},
   });
 
   ChatState copyWith({
@@ -755,6 +828,10 @@ class ChatState {
     Object? pendingPlan,
     List<QueuedMessage>? queuedMessages,
     List<V4BackgroundWork>? backgroundWorks,
+    V4Subagents? subagents,
+    bool replaceSubagents = false,
+    WorkflowRuns? workflowRuns,
+    Map<String, WorkflowRun>? journalWorkflowRuns,
   }) {
     return ChatState(
       messages: messages ?? this.messages,
@@ -765,8 +842,7 @@ class ChatState {
       mode: mode ?? this.mode,
       thoughtLevel: thoughtLevel ?? this.thoughtLevel,
       // thoughtLevels: 空列表 = 服务端未下发, 保留旧值 (有协议默认三级)
-      thoughtLevels:
-          (thoughtLevels != null && thoughtLevels.isNotEmpty)
+      thoughtLevels: (thoughtLevels != null && thoughtLevels.isNotEmpty)
           ? thoughtLevels
           : this.thoughtLevels,
       model: model ?? this.model,
@@ -784,12 +860,46 @@ class ChatState {
       isPlanMode: isPlanMode ?? this.isPlanMode,
       queuedMessages: queuedMessages ?? this.queuedMessages,
       backgroundWorks: backgroundWorks ?? this.backgroundWorks,
+      subagents: replaceSubagents ? subagents : subagents ?? this.subagents,
+      workflowRuns: workflowRuns ?? this.workflowRuns,
+      journalWorkflowRuns: journalWorkflowRuns ?? this.journalWorkflowRuns,
       // pendingPlan: sentinel 区分"不传"(保留旧值) 和"传null"(清空)
       pendingPlan: identical(pendingPlan, _clearPendingPlan)
           ? null
           : (pendingPlan is String ? pendingPlan : this.pendingPlan),
     );
   }
+}
+
+/// Use the workflow's own protocol state; legacy hosts can supply a live
+/// background-work marker but never an invented phase count.
+Map<String, WorkflowRun> workflowRunsFor(ChatState state) {
+  final runs = {...state.journalWorkflowRuns};
+  for (final pushed in state.workflowRuns.runs.values) {
+    final persisted = runs[pushed.id];
+    runs[pushed.id] = WorkflowRun({
+      ...?persisted?.data,
+      ...pushed.data,
+      // A terminal run cannot start again under the same run id.
+      if (persisted != null && !persisted.isActive && pushed.isActive)
+        'status': persisted.status,
+    });
+  }
+  for (final work in state.backgroundWorks) {
+    if (work.kind != 'workflow' ||
+        work.status != 'running' ||
+        work.workId.isEmpty) {
+      continue;
+    }
+    final previous = runs[work.workId];
+    runs[work.workId] = WorkflowRun({
+      'runId': work.workId,
+      'status': 'running',
+      'title': work.title,
+      ...?previous?.data,
+    });
+  }
+  return runs;
 }
 
 /// sentinel: copyWith 传此对象表示"清空 pendingPlan"
@@ -990,9 +1100,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     if (_taskId != null) {
       final hostId = _taskHostIdReader?.call(_taskId!);
       if (hostId != null) {
-        appLog.i(
-          '[Chat] bridge 导航: 任务路径 (taskId+hostId=$hostId)',
-        );
+        appLog.i('[Chat] bridge 导航: 任务路径 (taskId+hostId=$hostId)');
         return (null, hostId);
       }
       appLog.w('[Chat] bridge 导航: 任务库无 hostId (任务未入库?), 试项目回退');
@@ -1008,10 +1116,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     }
     appLog.i('[Chat] bridge 导航: 项目路径 (projectId=$pid host=${ws.hostId})');
     return (
-      {
-        'projectId': pid,
-        if (ws.hostId != null) 'hostId': ws.hostId,
-      },
+      {'projectId': pid, if (ws.hostId != null) 'hostId': ws.hostId},
       null,
     );
   }
@@ -1122,6 +1227,65 @@ class ChatNotifier extends StateNotifier<ChatState> {
       baseRevision: _v4Revision,
       baseLogEpoch: epoch,
     );
+  }
+
+  Future<void>? _discoveringWorkflows;
+  DateTime? _workflowDiscoveryRetryAt;
+
+  Future<void> discoverWorkflowRuns() async {
+    final retry = _workflowDiscoveryRetryAt;
+    if (_disposedNotifier ||
+        _taskId == null ||
+        (retry != null && DateTime.now().isBefore(retry)))
+      return;
+    final inflight = _discoveringWorkflows;
+    if (inflight != null) return inflight;
+    final check = _discoverWorkflowsOnce();
+    _discoveringWorkflows = check;
+    try {
+      await check;
+    } finally {
+      _discoveringWorkflows = null;
+    }
+  }
+
+  Future<void> _discoverWorkflowsOnce() async {
+    final task = _taskId;
+    try {
+      await fetchWorkflowJournal();
+      _workflowDiscoveryRetryAt = null;
+    } catch (_) {
+      if (!_disposedNotifier && task == _taskId) {
+        _workflowDiscoveryRetryAt = DateTime.now().add(
+          const Duration(minutes: 2),
+        );
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> fetchWorkflowJournal({
+    String? runId,
+    int? afterSequence,
+  }) async {
+    final taskId = _taskId;
+    if (taskId == null || taskId.isEmpty) {
+      throw StateError('会话未就绪');
+    }
+    final data = await _relay.workflowJournalV4(
+      workspacePath: _ref.workspacePath,
+      workspaceIdentity: _ref.workspaceIdentity,
+      sessionId: taskId,
+      runId: runId,
+      afterSequence: afterSequence,
+    );
+    if (!_disposedNotifier && taskId == _taskId && runId == null) {
+      state = state.copyWith(
+        journalWorkflowRuns: {
+          for (final run in WorkflowRun.parseList(data['runs'])) run.id: run,
+        },
+      );
+    }
+    return data;
   }
 
   /// 立即发送排队项 (sendQueuedNow — 相当于引导, 立即打断注入)
@@ -1702,6 +1866,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
           .map((e) => QueuedMessage(id: e.queueItemId, text: e.text))
           .toList(),
       backgroundWorks: snap.backgroundWorks,
+      subagents: snap.subagents,
+      workflowRuns: snap.workflowRuns,
+      replaceSubagents: true,
       tokenUsage: usage != null
           ? (input: usage.usedTokens, output: 0, max: usage.maxTokens)
           : state.tokenUsage,
@@ -1904,6 +2071,11 @@ class ChatNotifier extends StateNotifier<ChatState> {
         final updated = _applyRowDelta(row, path, append);
         _rows[rowId] = updated;
         _markDirtyRow(updated);
+      case V4WorkflowDelta(:final raw):
+        final updated = state.workflowRuns.apply(raw);
+        if (!identical(updated, state.workflowRuns)) {
+          state = state.copyWith(workflowRuns: updated);
+        }
       case V4StateUpdated(:final patch, :final revision):
         _applyStatePatch(patch);
         // state 变化 (队列增删等) 同样推进 revision
@@ -2062,6 +2234,20 @@ class ChatNotifier extends StateNotifier<ChatState> {
             .toList(),
       );
     }
+    if (patch.containsKey('workflowRuns')) {
+      state = state.copyWith(
+        workflowRuns: WorkflowRuns.fromJson(patch['workflowRuns']),
+      );
+    }
+    if (patch.containsKey('subagents')) {
+      final raw = patch['subagents'];
+      state = state.copyWith(
+        subagents: raw is Map
+            ? V4Subagents.fromJson(Map<String, dynamic>.from(raw))
+            : null,
+        replaceSubagents: true,
+      );
+    }
     if (patch.containsKey('backgroundWorks')) {
       state = state.copyWith(
         backgroundWorks: (patch['backgroundWorks'] as List<dynamic>? ?? [])
@@ -2121,8 +2307,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       // ★ AI 提问提示音: patch 实时路径同样仅「null → 非空」响一声
       //   (提问经 delta 增量到达、会话内直接弹答题窗, 不必等全量快照);
       //   保持非空的幂等刷新不重复响 (对齐 _checkNotify 的 null→非空判定)。
-      if (prevState.pendingQuestion == null &&
-          state.pendingQuestion != null) {
+      if (prevState.pendingQuestion == null && state.pendingQuestion != null) {
         _playSound();
       }
     }
@@ -3113,6 +3298,30 @@ class ChatNotifier extends StateNotifier<ChatState> {
     super.dispose();
   }
 
+  /// Read-only transcript; retain input and stable row IDs for pagination.
+  Future<({List<V4Row> rows, bool hasMore, int? logEpoch})>
+  fetchWorkflowActorTranscript(String sessionId, {int? beforeRowId}) async {
+    final result = await _relay.conversationRowsRangeV4(
+      workspacePath: _ref.workspacePath,
+      workspaceIdentity: _ref.workspaceIdentity,
+      sessionId: sessionId,
+      beforeRowId: beforeRowId,
+      limit: 100,
+    );
+    if (result['rows'] is! List) throw StateError('Transcript unavailable');
+    final rows = [
+      for (final raw in (result['rows'] as List).whereType<Map>())
+        V4Row.fromJson(Map<String, dynamic>.from(raw)),
+    ];
+    return (
+      rows: rows,
+      hasMore: result['hasMore'] == true,
+      logEpoch: result['atLogEpoch'] is int
+          ? result['atLogEpoch'] as int
+          : null,
+    );
+  }
+
   /// 子会话行 → 子代理 children 投影 (AgentCard 嵌套数据源)。
   /// 内存缓存 (子会话不可变历史); 递归限深 3 层 (子会话内再有 subagent 行
   /// 只保留摘要卡, 不再下钻)。失败向上抛, 由 AgentCard 降级为仅摘要。
@@ -3191,6 +3400,19 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
   /// 从权威行日志 _rows 按 childSessionId 找子代理行状态 (无则 null)。
   String? findSubagentStatus(String childSessionId) {
+    final projected = state.subagents?.running;
+    if (projected != null) {
+      for (final active in projected) {
+        if (active.childSessionId == childSessionId) return active.status;
+      }
+    }
+    for (final work in state.backgroundWorks) {
+      if (work.kind == 'subagent' &&
+          work.childSessionId == childSessionId &&
+          work.status == 'running') {
+        return work.blocked ? 'blocked' : 'running';
+      }
+    }
     for (final r in _rows.values) {
       if (r is V4SubagentRow && r.childSessionId == childSessionId) {
         return r.status;

@@ -44,6 +44,8 @@ import '../widgets/usage_detail_sheet.dart';
 import '../widgets/question_sheet.dart';
 import '../widgets/execution_trace.dart';
 import '../widgets/running_works.dart';
+import '../widgets/composer_status.dart';
+import '../widgets/workflow_directory.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/history_drawer.dart';
 import '../../../shared/widgets/reveal_drawer.dart';
@@ -331,9 +333,48 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     return msgCount - 1;
   }
 
+  Timer? _workflowRefreshTimer;
+  DateTime? _lastWorkflowRefresh;
+  ChatRef? _workflowRefreshChat;
+
+  void _refreshWorkflowDiscovery() {
+    if (!mounted ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        widget.chatRef.taskId == null ||
+        ref.read(relayConnectionStateProvider).valueOrNull !=
+            RelayConnectionState.ready) {
+      return;
+    }
+    final provider = chatProvider(widget.chatRef);
+    final chat = ref.read(provider);
+    if (chat.isLoadingHistory) return;
+    final checkNow = DateTime.now();
+    final live =
+        chat.isResponding ||
+        workflowRunsFor(chat).values.any((run) => run.isActive);
+    final spacing = Duration(seconds: live ? 15 : 45);
+    final last = _lastWorkflowRefresh;
+    if (_workflowRefreshChat == widget.chatRef &&
+        last != null &&
+        checkNow.difference(last) < spacing) {
+      return;
+    }
+    _lastWorkflowRefresh = checkNow;
+    _workflowRefreshChat = widget.chatRef;
+    unawaited(ref.read(provider.notifier).discoverWorkflowRuns());
+  }
+
   @override
   void initState() {
     super.initState();
+    _workflowRefreshTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _refreshWorkflowDiscovery(),
+    );
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _refreshWorkflowDiscovery(),
+    );
     _scrollController.addListener(_onScrollChanged);
     // center 锚定下 offset 0 = 锚点 (列表中部), 不是视觉底部;
     // 缓存会话首帧就有消息 (不触发 didUpdateWidget 的加载完成分支),
@@ -358,6 +399,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
 
   @override
   void dispose() {
+    _workflowRefreshTimer?.cancel();
     _messageController.dispose();
     _scrollController.dispose();
     _inputFocusNode.dispose();
@@ -609,6 +651,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     int index,
     ThemeData theme,
     int lastUserIndex,
+    bool autoExpandExecution,
   ) {
     final msg = state.messages[index];
     // 压缩标记: 居中药丸, 不走消息气泡
@@ -638,6 +681,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         if (showDateSeparator) DateSeparator(date: msg.createdAt),
         MessageBubble(
           message: msg,
+          autoExpandExecution: autoExpandExecution && msg.isStreaming,
           theme: theme,
           isLastUserMessage: isLastUserMessage,
           isResponding: state.isResponding,
@@ -768,6 +812,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
 
   @override
   Widget build(BuildContext context) {
+    final autoExpandExecution = ref.watch(autoExpandExecutionProvider);
     final theme = Theme.of(context);
     final state = widget.state;
 
@@ -778,7 +823,8 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     // build 里只取 padding.top → 横幅/todo 条钻到胶囊底下被遮挡。
     // 统一在 build 里算好 topInset 传下去, body 内不要再碰 padding.top。
     final topInset =
-        MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight;
+        MediaQuery.of(context).padding.top +
+        ChatFloatingHeader.effectiveBarHeight;
     // 顶部横幅类 (连接状态/错误/计划批准) 是否在 Column 流里占位:
     // 占位时列表区已被顶到横幅之下, 浮动面板只需小间距; 无横幅时
     // 列表区从屏幕顶起 (内容穿过胶囊栏), 面板要自己避开胶囊栏。
@@ -947,18 +993,13 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                     : '${quotaPct.toStringAsFixed(quotaPct < 10 ? 1 : 0)}%',
               )
             : null,
-        // iOS: 灵动岛承载用量后, App 内完整明细的唯一入口 (Android 不传, 头部胶囊已可点)
-        onOpenUsage: Platform.isIOS
-            ? () => UsageDetailSheet.show(
-                  context,
-                  tokenUsage: state.tokenUsage,
-                  quotaAsync: ref.read(glmQuotaProvider),
-                  onRefresh: () =>
-                      ref.read(glmQuotaProvider.notifier).refresh(),
-                  onCompact: () =>
-                      ref.read(chatProvider(widget.chatRef).notifier).compact(),
-                )
+        onOpenWorkflows: widget.chatRef.taskId == null
+            ? null
+            : () => _openWorkflows(context),
+        onOpenActivity: Platform.isIOS
+            ? () => _openTaskOverview(context)
             : null,
+        onOpenUsage: Platform.isIOS ? () => _openUsageDetails(context) : null,
       ),
       // 内容可穿过顶部: 无占位块, 消息列表从 y=0 起滚, 从三枚胶囊的空隙
       // 与毛玻璃后穿过; 顶部渐变把穿过内容淡出 (胶囊由 appBar 层盖在渐变上)。
@@ -1199,6 +1240,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                                     msgIndex,
                                                     theme,
                                                     lastUserIndex,
+                                                    autoExpandExecution,
                                                   ),
                                                 );
                                               }
@@ -1262,6 +1304,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                                   msgIndex,
                                                   theme,
                                                   lastUserIndex,
+                                                  autoExpandExecution,
                                                 ),
                                               );
                                             },
@@ -1293,19 +1336,6 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                 ),
                             ],
                           ),
-                    // 浮动: Todo 计划面板 (叠加在消息列表上方, 展开/收起不影响列表滚动)
-                    // 内容可穿过顶部: 面板下移到胶囊栏之下
-                    if (state.plan.isNotEmpty)
-                      Positioned(
-                        top: topBannerShown ? 8 : topInset + 6,
-                        left: 0,
-                        right: 0,
-                        child: PlanList(
-                          plan: state.plan,
-                          theme: theme,
-                          isResponding: state.isResponding,
-                        ),
-                      ),
                   ],
                 ),
               ),
@@ -1318,58 +1348,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               // AI 提问提示条: 挂起时常驻输入栏上方, 点击弹出答题弹窗
               if (state.pendingQuestion != null)
                 QuestionPendingBar(onTap: () => _openQuestionSheet(theme)),
-              // 后台运行指示条: 运行中子智能体 / 后台终端 >0 时常驻输入栏上方,
-              // 点击弹清单面板 (子智能体进详情, 后台终端可取消)
-              Builder(
-                builder: (context) {
-                  final runningSubs = runningSubagentsIn(state.messages);
-                  final bashWorks = state.backgroundWorks
-                      .where((w) => w.kind == 'bash' && w.status == 'running')
-                      .toList();
-                  if (runningSubs.isEmpty && bashWorks.isEmpty) {
-                    return const SizedBox.shrink();
-                  }
-                  // 胶囊自带入场动画, 常驻与消失由这里直接增删 (短内容, 无需 AnimatedSize)
-                  return Padding(
-                    padding: const EdgeInsets.only(
-                      bottom: AppSpacing.sm - 2,
-                      left: AppSpacing.md,
-                      right: AppSpacing.md,
-                    ),
-                    child: RunningWorkBar(
-                      subagentCount: runningSubs.length,
-                      bashCount: bashWorks.length,
-                      onTap: () => showRunningWorksSheet(
-                        context,
-                        theme: theme,
-                        subagents: runningSubs,
-                        bashWorks: bashWorks,
-                        onOpenSubagent: (part) {
-                          if (!mounted) return;
-                          // 先关清单弹窗, 再从该 SubagentPart 构建详情弹窗
-                          Navigator.of(context).pop();
-                          final nodes = buildExecutionNodes([part]);
-                          if (nodes.isEmpty) return;
-                          showExecutionDetail(
-                            context,
-                            nodes.first,
-                            theme,
-                            onLoadChildren: (childSessionId) => ref
-                                .read(chatProvider(widget.chatRef).notifier)
-                                .loadSubagentChildren(childSessionId),
-                            onLiveRefresh: (childSessionId) => ref
-                                .read(chatProvider(widget.chatRef).notifier)
-                                .refreshSubagentDetail(childSessionId),
-                          );
-                        },
-                        onCancelBash: (work) => ref
-                            .read(chatProvider(widget.chatRef).notifier)
-                            .cancelBackgroundWork(work.workId),
-                      ),
-                    ),
-                  );
-                },
-              ),
+              _buildComposerStatus(context, state, theme),
               _buildInputArea(theme),
             ],
           ),
@@ -1423,7 +1402,9 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     // (此 context 在 Scaffold 之上, padding.top 只有状态栏, 需 +胶囊栏)
     return Padding(
       padding: EdgeInsets.only(
-        top: MediaQuery.of(context).padding.top + ChatFloatingHeader.effectiveBarHeight,
+        top:
+            MediaQuery.of(context).padding.top +
+            ChatFloatingHeader.effectiveBarHeight,
       ),
       child: Center(
         child: Column(
@@ -1463,6 +1444,193 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     if (h < 14) return ('中午好呀', '有什么任务要交给我？');
     if (h < 18) return ('下午好', '有什么任务要交给我？');
     return ('晚上好呀，今天辛苦啦', '还有什么要交给我的吗？');
+  }
+
+  Future<void> _openUsageDetails(BuildContext context) => UsageDetailSheet.show(
+    context,
+    tokenUsage: ref.read(chatProvider(widget.chatRef)).tokenUsage,
+    quotaAsync: ref.read(glmQuotaProvider),
+    onRefresh: () => ref.read(glmQuotaProvider.notifier).refresh(),
+    onCompact: () => ref.read(chatProvider(widget.chatRef).notifier).compact(),
+  );
+
+  Future<void> _openWorkflows(BuildContext context) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    return showWorkflowDirectory(context, widget.chatRef);
+  }
+
+  Future<void> _openTaskOverview(BuildContext context) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => Consumer(
+        builder: (context, ref, _) {
+          final current = ref.watch(chatProvider(widget.chatRef));
+          final active = workflowRunsFor(
+            current,
+          ).values.where((r) => r.isActive).toList();
+          final done = current.plan
+              .where((p) => p.status == TodoStatus.completed)
+              .length;
+          final waiting =
+              current.pendingPermissions.length +
+              (current.pendingQuestion == null ? 0 : 1);
+          void afterClose(Future<void> Function() open) {
+            Navigator.of(sheetContext).pop();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) open();
+            });
+          }
+
+          return FractionallySizedBox(
+            heightFactor: .58,
+            child: SafeArea(
+              top: false,
+              child: ListView(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                children: [
+                  ListTile(
+                    title: const Text('任务概览'),
+                    subtitle: Text(
+                      current.sessionTitle ??
+                          (widget.chatRef.taskId == null ? '当前会话' : '当前任务'),
+                    ),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.timelapse_outlined),
+                    title: Text(
+                      waiting > 0
+                          ? '等你确认 · $waiting'
+                          : current.isResponding
+                          ? '正在工作'
+                          : '当前空闲',
+                    ),
+                    subtitle: current.plan.isEmpty
+                        ? null
+                        : Text('任务清单 $done/${current.plan.length}'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      _scrollToBottom();
+                    },
+                  ),
+                  for (final run in active.take(3))
+                    ListTile(
+                      leading: const Icon(Icons.hub_outlined),
+                      title: Text(run.label),
+                      subtitle: Text(
+                        [
+                          run.statusLabel,
+                          if (run.currentPhase.isNotEmpty &&
+                              run.currentPhase != run.label)
+                            run.currentPhase,
+                          if (run.total > 0)
+                            '${run.settled}/${run.total} 节点已结束',
+                        ].join(' · '),
+                      ),
+                      onTap: () => afterClose(
+                        () => Navigator.of(this.context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => WorkflowRunDetail(
+                              chat: widget.chatRef,
+                              initial: run,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (widget.chatRef.taskId != null)
+                    ListTile(
+                      leading: const Icon(Icons.history),
+                      title: const Text('工作流与历史'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () =>
+                          afterClose(() => _openWorkflows(this.context)),
+                    ),
+                  ListTile(
+                    leading: const Icon(Icons.data_usage_outlined),
+                    title: const Text('用量详情'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () =>
+                        afterClose(() => _openUsageDetails(this.context)),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildComposerStatus(
+    BuildContext context,
+    ChatState state,
+    ThemeData theme,
+  ) {
+    int runningTerminals(ChatState s) => s.backgroundWorks
+        .where((w) => w.kind == 'bash' && w.status == 'running')
+        .length;
+
+    return ComposerStatusBar(
+      plan: state.plan,
+      responding: state.isResponding,
+      active: liveSubagentsFor(state).length + runningTerminals(state),
+      activeWorkflows: workflowRunsFor(
+        state,
+      ).values.where((r) => r.isActive).length,
+      onWorkflows: widget.chatRef.taskId == null
+          ? null
+          : () => _openWorkflows(context),
+      onPlan: () => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (_) => Consumer(
+          builder: (context, ref, child) => ComposerPlanSheet(
+            plan: ref.watch(chatProvider(widget.chatRef)).plan,
+          ),
+        ),
+      ),
+      onAgents: () => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => Consumer(
+          builder: (sheetContext, ref, child) {
+            final current = ref.watch(chatProvider(widget.chatRef));
+            return RunningWorksSheet(
+              subagents: liveSubagentsFor(current),
+              bashWorks: current.backgroundWorks
+                  .where((w) => w.kind == 'bash' && w.status == 'running')
+                  .toList(),
+              theme: theme,
+              onOpenSubagent: (part) {
+                if (!mounted || part.childSessionId == null) return;
+                Navigator.of(sheetContext).pop();
+                final nodes = buildExecutionNodes([part]);
+                if (nodes.isEmpty) return;
+                showExecutionDetail(
+                  context,
+                  nodes.first,
+                  theme,
+                  onLoadChildren: (id) => this.ref
+                      .read(chatProvider(widget.chatRef).notifier)
+                      .loadSubagentChildren(id),
+                  onLiveRefresh: (id) => this.ref
+                      .read(chatProvider(widget.chatRef).notifier)
+                      .refreshSubagentDetail(id),
+                );
+              },
+              onCancelBash: (work) => ref
+                  .read(chatProvider(widget.chatRef).notifier)
+                  .cancelBackgroundWork(work.workId),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   Widget _buildInputArea(ThemeData theme) {
