@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 
 /// 能力页自定义头部 (替代传统 AppBar 背景条)
 ///
@@ -55,7 +56,11 @@ class CapsPageHeader extends StatelessWidget implements PreferredSizeWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final actionList = actions ?? const <Widget>[];
+    final panel = ChatToolPanel.of(context);
+    final actionList = [
+      ...?actions,
+      if (ChatToolPanel.closeButton(context) case final Widget close) close,
+    ];
     return SafeArea(
       bottom: false,
       child: SizedBox(
@@ -80,7 +85,10 @@ class CapsPageHeader extends StatelessWidget implements PreferredSizeWidget {
             ),
             Positioned(
               left: plain ? 4 : AppSpacing.md,
-              child: plain
+              child: panel != null && onBack == null
+                  ? (ChatToolPanel.backButton(context) ??
+                        const SizedBox.shrink())
+                  : plain
                   ? IconButton(
                       icon: const Icon(Icons.chevron_left, size: 28),
                       tooltip: '返回',

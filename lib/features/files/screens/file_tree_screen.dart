@@ -9,6 +9,7 @@ import '../../../providers/file_tree_provider.dart';
 import '../../../providers/git_provider.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 import '../../../shared/widgets/app_empty_state.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 import '../../agent/widgets/caps_page_chrome.dart';
 import '../../chat/screens/file_preview_screen.dart';
 import '../widgets/file_tree_row.dart';
@@ -128,7 +129,18 @@ class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
           .toggleDir(node.entry.path);
       return;
     }
-    context.push(filePreviewRouteUrl(node.entry.path, workspace: _ws));
+    _openPreview(node.entry.path);
+  }
+
+  void _openPreview(String path) {
+    if (ChatToolPanel.of(context) != null) {
+      ChatToolPanel.push<void>(
+        context,
+        (_) => FilePreviewScreen(path: path, workspace: _ws),
+      );
+    } else {
+      context.push(filePreviewRouteUrl(path, workspace: _ws));
+    }
   }
 
   void _onLongPress(FileTreeNode node) {
@@ -137,8 +149,7 @@ class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
       node: node,
       workspacePath: _ws,
       onAddToChat: widget.onAddToChat,
-      onOpenPreview: () =>
-          context.push(filePreviewRouteUrl(node.entry.path, workspace: _ws)),
+      onOpenPreview: () => _openPreview(node.entry.path),
     );
   }
 }

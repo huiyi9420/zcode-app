@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/relay/workflow_runs.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 import '../../../providers/chat_provider.dart';
 import 'workflow_actor_session.dart';
 
@@ -100,48 +101,48 @@ class _WorkflowDirectoryState extends ConsumerState<WorkflowDirectory> {
       },
     );
 
-    return FractionallySizedBox(
-      heightFactor: .78,
-      child: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            ListTile(
-              title: const Text('当前会话的工作流'),
-              trailing: IconButton(
-                tooltip: '刷新运行记录',
-                onPressed: _loading ? null : _refresh,
-                icon: const Icon(Icons.refresh),
+    final content = SafeArea(
+      top: false,
+      child: Column(
+        children: [
+          ListTile(
+            title: const Text('当前会话的工作流'),
+            trailing: IconButton(
+              tooltip: '刷新运行记录',
+              onPressed: _loading ? null : _refresh,
+              icon: const Icon(Icons.refresh),
+            ),
+          ),
+          if (_loading) const LinearProgressIndicator(),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _refresh,
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                children: [
+                  ListTile(title: Text('执行中 · ${active.length}')),
+                  if (active.isEmpty)
+                    const ListTile(subtitle: Text('没有正在执行的工作流')),
+                  ...active.map(record),
+                  const Divider(),
+                  ListTile(title: Text('历史记录 · ${ended.length}')),
+                  if (_failed)
+                    const ListTile(subtitle: Text('暂时读不到桌面端的历史记录，可下拉重试。')),
+                  if (!_failed && !_loading && ended.isEmpty)
+                    const ListTile(subtitle: Text('此会话暂无历史记录')),
+                  ...ended.map(record),
+                  if (_history.length >= 64)
+                    const ListTile(subtitle: Text('桌面端本次返回最近 64 条运行记录。')),
+                ],
               ),
             ),
-            if (_loading) const LinearProgressIndicator(),
-            Expanded(
-              child: RefreshIndicator(
-                onRefresh: _refresh,
-                child: ListView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  children: [
-                    ListTile(title: Text('执行中 · ${active.length}')),
-                    if (active.isEmpty)
-                      const ListTile(subtitle: Text('没有正在执行的工作流')),
-                    ...active.map(record),
-                    const Divider(),
-                    ListTile(title: Text('历史记录 · ${ended.length}')),
-                    if (_failed)
-                      const ListTile(subtitle: Text('暂时读不到桌面端的历史记录，可下拉重试。')),
-                    if (!_failed && !_loading && ended.isEmpty)
-                      const ListTile(subtitle: Text('此会话暂无历史记录')),
-                    ...ended.map(record),
-                    if (_history.length >= 64)
-                      const ListTile(subtitle: Text('桌面端本次返回最近 64 条运行记录。')),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
+    return ChatToolPanel.of(context) == null
+        ? FractionallySizedBox(heightFactor: .78, child: content)
+        : content;
   }
 }
 
@@ -243,8 +244,10 @@ class _WorkflowRunDetailState extends ConsumerState<WorkflowRunDetail> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('工作流'),
+        title: const Text('工作流详情'),
+        leading: ChatToolPanel.backButton(context),
         actions: [
+          if (ChatToolPanel.closeButton(context) case final Widget close) close,
           IconButton(
             tooltip: '刷新运行记录',
             onPressed: _loading ? null : _load,

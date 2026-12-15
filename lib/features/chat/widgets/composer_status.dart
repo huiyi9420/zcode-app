@@ -10,8 +10,6 @@ class ComposerStatusBar extends StatelessWidget {
   final int active;
   final VoidCallback onPlan;
   final VoidCallback onAgents;
-  final int activeWorkflows;
-  final VoidCallback? onWorkflows;
 
   const ComposerStatusBar({
     super.key,
@@ -20,14 +18,11 @@ class ComposerStatusBar extends StatelessWidget {
     required this.active,
     required this.onPlan,
     required this.onAgents,
-    this.activeWorkflows = 0,
-    this.onWorkflows,
   });
 
   @override
   Widget build(BuildContext context) {
-    final showWorkflows = activeWorkflows > 0 && onWorkflows != null;
-    if (plan.isEmpty && active == 0 && !showWorkflows) {
+    if (plan.isEmpty && active == 0) {
       return const SizedBox.shrink();
     }
     final theme = Theme.of(context);
@@ -68,17 +63,10 @@ class ComposerStatusBar extends StatelessWidget {
                 Text('$phase $done/${plan.length}'),
                 onPlan,
               ),
-            if (showWorkflows)
-              chip(
-                Icons.hub_outlined,
-                '查看工作流与历史',
-                Text('工作流 $activeWorkflows'),
-                onWorkflows!,
-              ),
             if (active > 0)
               chip(
                 Icons.account_tree_outlined,
-                '查看活跃子代理和后台终端',
+                '查看活跃任务',
                 Text('活跃中 $active'),
                 onAgents,
               ),

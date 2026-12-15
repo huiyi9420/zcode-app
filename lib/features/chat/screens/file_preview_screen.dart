@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+
+import '../../../shared/widgets/chat_tool_panel.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -542,12 +544,14 @@ class _FilePreviewScreenState extends ConsumerState<FilePreviewScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        leading: ChatToolPanel.backButton(context),
         // 长按标题查看完整路径
         title: GestureDetector(
           onLongPress: () => _showFullPath(context),
           child: Text(name),
         ),
         actions: [
+          if (ChatToolPanel.closeButton(context) case final Widget close) close,
           if (defaultTargetPlatform == TargetPlatform.iOS)
             FutureBuilder<Uint8List?>(
               future: _shareSymbol,

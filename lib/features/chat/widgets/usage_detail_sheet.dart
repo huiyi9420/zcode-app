@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/models/glm_quota.dart' as glm;
 import '../../../providers/app_providers.dart';
 import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 import '../screens/usage_stats_page.dart';
 
 /// 用量详情底部弹窗 — 顶栏 UsagePill / 上下文环统一入口
@@ -46,7 +47,8 @@ class UsageDetailSheet extends StatelessWidget {
       context: context,
       constraints: BoxConstraints(
         maxWidth: 640,
-        minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+        minHeight:
+            MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
       ),
       showDragHandle: true,
       backgroundColor: Color.alphaBlend(
@@ -142,7 +144,8 @@ class UsageDetailSheet extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('用量详情', style: theme.textTheme.titleMedium),
+            if (ChatToolPanel.of(context) == null)
+              Text('用量详情', style: theme.textTheme.titleMedium),
             const SizedBox(height: 16),
             _buildTokenSection(context),
             Divider(
@@ -217,7 +220,12 @@ class UsageDetailSheet extends StatelessWidget {
                   icon: Icons.compress_rounded,
                   label: '压缩',
                   onTap: () {
-                    Navigator.pop(context);
+                    final panel = ChatToolPanel.of(context);
+                    if (panel == null) {
+                      Navigator.pop(context);
+                    } else {
+                      panel.close();
+                    }
                     onCompact!();
                   },
                 ),
@@ -291,7 +299,9 @@ class UsageDetailSheet extends StatelessWidget {
             }
             final level = quota.credentialMessage;
             final mcp = quota.mcp;
-            final cycle = UsageDetailSheet._billingCycleCn(quota.planBillingCycle);
+            final cycle = UsageDetailSheet._billingCycleCn(
+              quota.planBillingCycle,
+            );
             final planMeta = <String>[
               if (quota.planExpireAt != null)
                 '到期 ${UsageDetailSheet._fmtDate(quota.planExpireAt!)}',
@@ -380,11 +390,9 @@ class UsageDetailSheet extends StatelessWidget {
               label: '使用统计',
               onTap: () {
                 final navigator = Navigator.of(context);
-                navigator.pop();
+                if (ChatToolPanel.of(context) == null) navigator.pop();
                 navigator.push(
-                  MaterialPageRoute(
-                    builder: (_) => const UsageStatsPage(),
-                  ),
+                  MaterialPageRoute(builder: (_) => const UsageStatsPage()),
                 );
               },
             ),
@@ -431,7 +439,8 @@ class _QuotaSourceSwitch extends ConsumerWidget {
     );
 
     // 当前来源：有数据时以数据标记为准，否则以 notifier 解析的生效来源为准。
-    final source = quotaAsync.valueOrNull?.source ??
+    final source =
+        quotaAsync.valueOrNull?.source ??
         (notifier.effectiveSource == 'api' ? 'api' : 'session');
 
     // 两个来源都可用才给切；否则只显示当前来源小字。

@@ -104,42 +104,39 @@ void main() {
       ));
     },
   );
-  testWidgets(
-    'running workflow fits phone width without a duplicate file chip',
-    (tester) async {
-      tester.view.physicalSize = const Size(320, 680);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      final taps = <String>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ComposerStatusBar(
-              plan: const [
-                PlanItem(content: '完成步骤', status: TodoStatus.completed),
-                PlanItem(content: '运行步骤', status: TodoStatus.inProgress),
-              ],
-              responding: true,
-              active: 1,
-              activeWorkflows: 1,
-              onPlan: () => taps.add('plan'),
-              onWorkflows: () => taps.add('workflows'),
-              onAgents: () => taps.add('agents'),
-            ),
+  testWidgets('one active shortcut fits phone width without duplicate chips', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 680);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final taps = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComposerStatusBar(
+            plan: const [
+              PlanItem(content: '完成步骤', status: TodoStatus.completed),
+              PlanItem(content: '运行步骤', status: TodoStatus.inProgress),
+            ],
+            responding: true,
+            active: 1,
+            onPlan: () => taps.add('plan'),
+            onAgents: () => taps.add('agents'),
           ),
         ),
-      );
-      expect(find.text('处理中 1/2'), findsOneWidget);
-      expect(find.text('活跃中 1'), findsOneWidget);
-      expect(find.text('工作流 1'), findsOneWidget);
-      expect(find.textContaining('文件变更', findRichText: true), findsNothing);
-      for (final label in ['查看任务进度', '查看工作流与历史', '查看活跃子代理和后台终端']) {
-        await tester.tap(find.byTooltip(label));
-        await tester.pump();
-      }
-      expect(taps, ['plan', 'workflows', 'agents']);
-      expect(tester.takeException(), isNull);
-    },
-  );
+      ),
+    );
+    expect(find.text('处理中 1/2'), findsOneWidget);
+    expect(find.text('活跃中 1'), findsOneWidget);
+    expect(find.textContaining('工作流'), findsNothing);
+    expect(find.textContaining('文件变更', findRichText: true), findsNothing);
+    for (final label in ['查看任务进度', '查看活跃任务']) {
+      await tester.tap(find.byTooltip(label));
+      await tester.pump();
+    }
+    expect(taps, ['plan', 'agents']);
+    expect(tester.takeException(), isNull);
+  });
 }

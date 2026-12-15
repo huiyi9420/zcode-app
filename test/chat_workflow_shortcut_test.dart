@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:zcode_app/core/relay/relay_client.dart';
+import 'package:zcode_app/core/relay/relay_events.dart';
 import 'package:zcode_app/core/relay/workflow_runs.dart';
 import 'package:zcode_app/features/chat/screens/chat_screen.dart';
 import 'package:zcode_app/features/chat/widgets/composer_status.dart';
@@ -38,11 +39,57 @@ class _Chat extends ChatNotifier {
             'runId': 'fixture-run',
             'status': status,
             'label': '测试工作流',
+            'actors': [
+              {
+                'siteId': 'review',
+                'ordinal': 1,
+                'sessionId': 'attached-child',
+                'name': '流程内审核员',
+              },
+            ],
           }),
         },
       ),
     );
   }
+
+  void extraWork(bool active) {
+    state = state.copyWith(
+      subagents: V4Subagents.fromJson({
+        'running': active
+            ? [
+                {
+                  'childSessionId': 'attached-child',
+                  'subagentType': '流程内审核员',
+                  'status': 'running',
+                },
+                {
+                  'childSessionId': 'independent-child',
+                  'subagentType': '独立检查员',
+                  'status': 'running',
+                },
+              ]
+            : [],
+      }),
+      backgroundWorks: active
+          ? [
+              V4BackgroundWork(
+                workId: 'terminal-fixture',
+                title: '测试终端',
+                startedAt: DateTime.utc(2026),
+              ),
+            ]
+          : [],
+    );
+  }
+
+  @override
+  Future<({List<V4Row> rows, bool hasMore, int? logEpoch})>
+  fetchWorkflowActorTranscript(String sessionId, {int? beforeRowId}) async => (
+    rows: [V4UserInputRow(rowId: 1, text: '子代理测试正文')],
+    hasMore: false,
+    logEpoch: 1,
+  );
 
   @override
   Future<Map<String, dynamic>> fetchWorkflowJournal({
@@ -74,7 +121,7 @@ void main() {
       final bar = find.byType(ComposerStatusBar);
       final workflow = find.descendant(
         of: bar,
-        matching: find.byTooltip('查看工作流与历史'),
+        matching: find.byTooltip('查看活跃任务'),
       );
       expect(workflow, findsNothing);
       expect(tester.getSize(bar).height, 0);
@@ -86,8 +133,33 @@ void main() {
       notifier.changeWorkflow('running');
       await tester.pumpAndSettle();
       expect(workflow, findsOneWidget);
-      expect(find.text('工作流 1'), findsOneWidget);
+      expect(find.text('活跃中 1'), findsOneWidget);
+      notifier.extraWork(true);
+      await tester.pumpAndSettle();
+      expect(find.text('活跃中 3'), findsOneWidget);
+      expect(find.text('活跃中 4'), findsNothing);
+      await tester.tap(workflow);
+      await tester.pumpAndSettle();
+      expect(find.text('活跃任务'), findsOneWidget);
+      expect(find.text('独立检查员'), findsOneWidget);
+      expect(find.text('测试终端'), findsOneWidget);
+      expect(find.text('流程内审核员'), findsNothing);
+      await tester.tap(find.text('独立检查员'));
+      await tester.pumpAndSettle();
+      expect(find.text('子代理测试正文'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回上一级'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('测试工作流'));
+      await tester.pumpAndSettle();
+      expect(find.text('工作流详情'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回上一级'));
+      await tester.pumpAndSettle();
+      expect(find.text('活跃任务'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭工具面板'));
+      await tester.pumpAndSettle();
+      expect(find.text('活跃任务'), findsNothing);
 
+      notifier.extraWork(false);
       notifier.changeWorkflow('completed');
       await tester.pumpAndSettle();
       expect(workflow, findsNothing);
@@ -99,6 +171,22 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('当前会话的工作流'), findsOneWidget);
       expect(find.text('测试工作流'), findsOneWidget);
+      await tester.tap(find.text('测试工作流'));
+      await tester.pumpAndSettle();
+      expect(find.text('工作流详情'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回上一级'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前会话的工作流'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回上一级'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前会话的工作流'), findsNothing);
+      await tester.tap(find.text('用量详情'));
+      await tester.pumpAndSettle();
+      expect(find.text('本会话 Token'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭工具面板'));
+      await tester.pumpAndSettle();
+      expect(find.text('本会话 Token'), findsNothing);
+      expect(find.text('更多'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

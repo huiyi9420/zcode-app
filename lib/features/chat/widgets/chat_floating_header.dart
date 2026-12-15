@@ -32,6 +32,7 @@ class ChatFloatingHeader extends StatelessWidget
 
   /// 更多菜单 → 新对话 (跳回不带 task 的聊天页)
   final VoidCallback onNewChat;
+  final VoidCallback? onOpenMore;
 
   /// 更多菜单 → 悬浮窗监视 (null = 非 Android, 菜单项隐藏)
   final VoidCallback? onOpenPip;
@@ -61,6 +62,7 @@ class ChatFloatingHeader extends StatelessWidget
     this.usagePill,
     required this.onMenuTap,
     required this.onNewChat,
+    this.onOpenMore,
     this.onOpenPip,
     this.onOpenGit,
     this.onOpenFileTree,
@@ -232,7 +234,7 @@ class ChatFloatingHeader extends StatelessWidget
                       color: inkColor,
                     ),
                     tooltip: '更多',
-                    onPressed: () => _openMoreMenu(context),
+                    onPressed: onOpenMore ?? () => _openMoreMenu(context),
                     visualDensity: VisualDensity.compact,
                   ),
                 ],
@@ -378,7 +380,7 @@ class ChatFloatingHeader extends StatelessWidget
                     color: inkColor,
                   ),
                   tooltip: '更多',
-                  onPressed: () => _openMoreMenu(context),
+                  onPressed: onOpenMore ?? () => _openMoreMenu(context),
                   style: IconButton.styleFrom(
                     foregroundColor: inkColor,
                     minimumSize: const Size(48, 48),

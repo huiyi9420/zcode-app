@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
+
+import '../../../shared/widgets/chat_tool_panel.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/relay/relay_events.dart';
@@ -197,7 +199,9 @@ class _WorkflowActorSessionState extends ConsumerState<WorkflowActorSession>
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.name),
+        leading: ChatToolPanel.backButton(context),
         actions: [
+          if (ChatToolPanel.closeButton(context) case final Widget close) close,
           IconButton(
             tooltip: '刷新子代理会话',
             onPressed: _loading ? null : _load,

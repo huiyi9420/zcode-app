@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../core/logging/app_logger.dart';
 import '../../../core/relay/relay_events.dart';
 import '../../../core/relay/relay_protocol.dart';
+import '../../../core/relay/workflow_runs.dart';
 import '../../../core/services/live_activity_service.dart';
 import '../../../core/services/update_service.dart';
 import '../../../data/models/glm_quota.dart' as glm;
@@ -34,6 +35,8 @@ import '../widgets/chat_floating_header.dart';
 import '../widgets/code_block.dart';
 import '../widgets/thought_block.dart';
 import '../widgets/approval_cards.dart';
+import '../../settings/screens/settings_screen.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 import '../widgets/chat_helpers.dart';
 import '../widgets/chat_keyboard_dismiss_region.dart';
 import '../widgets/plan_card.dart';
@@ -44,9 +47,9 @@ import '../widgets/composer.dart';
 import '../widgets/usage_detail_sheet.dart';
 import '../widgets/question_sheet.dart';
 import '../widgets/execution_trace.dart';
-import '../widgets/running_works.dart';
 import '../widgets/composer_status.dart';
 import '../widgets/workflow_directory.dart';
+import '../widgets/workflow_actor_session.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/history_drawer.dart';
 import '../../../shared/widgets/reveal_drawer.dart';
@@ -945,33 +948,18 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
           onRefreshQuota: () => ref.read(glmQuotaProvider.notifier).refresh(),
         ),
         onMenuTap: widget.onMenuTap,
-        onNewChat: () {
-          // 跳回不带 task 的聊天页 (replace: 原地替换, 保持返回栈)
-          context.replace(
-            '${AppRoutes.chat}?workspace=${Uri.encodeComponent(widget.workspacePath)}',
-          );
-        },
+        onNewChat: _newChat,
+        onOpenMore: theme.platform == TargetPlatform.iOS
+            ? _openChatTools
+            : null,
         // 悬浮窗进度监视器 (画中画; flutter_overlay_window 仅 Android)
         onOpenPip: Platform.isAndroid ? _openPipOverlay : null,
         // 项目文件树 (对齐网页端 WorkspaceFileTree; 任何项目可用, 无门控)
         onOpenFileTree: () {
-          // 推页前清焦点: 避免返回时残留焦点导致键盘自动弹起
           FocusManager.instance.primaryFocus?.unfocus();
           Navigator.push(
             context,
-            MaterialPageRoute<void>(
-              builder: (_) => FileTreeScreen(
-                treeRef: FileTreeRef(
-                  workspacePath: widget.workspacePath,
-                  workspaceIdentity: widget.chatRef.workspaceIdentity,
-                ),
-                onAddToChat: (rel) {
-                  // 树页已 pop 自己; 此刻 chat 页在顶, 插入 @提及并聚焦输入框
-                  _insertAtCursor('@$rel ');
-                  _inputFocusNode.requestFocus();
-                },
-              ),
-            ),
+            MaterialPageRoute<void>(builder: (_) => _fileTreeScreen()),
           );
         },
         // Git 工具全屏页 (查看更改/分支/历史/提交/推送)
@@ -1398,7 +1386,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
               // AI 提问提示条: 挂起时常驻输入栏上方, 点击弹出答题弹窗
               if (state.pendingQuestion != null)
                 QuestionPendingBar(onTap: () => _openQuestionSheet(theme)),
-              _buildComposerStatus(context, state, theme),
+              _buildComposerStatus(context, state),
               _buildInputArea(theme),
             ],
           ),
@@ -1496,6 +1484,86 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     return ('晚上好呀，今天辛苦啦', '还有什么要交给我的吗？');
   }
 
+  void _newChat() {
+    if (!mounted) return;
+    context.replace(
+      '${AppRoutes.chat}?workspace=${Uri.encodeComponent(widget.workspacePath)}',
+    );
+  }
+
+  Widget _fileTreeScreen({VoidCallback? closePanel}) => FileTreeScreen(
+    treeRef: FileTreeRef(
+      workspacePath: widget.workspacePath,
+      workspaceIdentity: widget.chatRef.workspaceIdentity,
+    ),
+    onAddToChat: (rel) {
+      closePanel?.call();
+      if (!mounted) return;
+      _insertAtCursor('@$rel ');
+      _inputFocusNode.requestFocus();
+    },
+  );
+
+  Widget _workflowToolPage() => ChatToolPage(
+    title: '工作流与历史',
+    child: WorkflowDirectory(chat: widget.chatRef),
+  );
+
+  Widget _usageToolPage() => ChatToolPage(
+    title: '用量详情',
+    child: UsageDetailSheet(
+      tokenUsage: ref.read(chatProvider(widget.chatRef)).tokenUsage,
+      quotaAsync: ref.read(glmQuotaProvider),
+      onRefresh: () => ref.read(glmQuotaProvider.notifier).refresh(),
+      onCompact: () =>
+          ref.read(chatProvider(widget.chatRef).notifier).compact(),
+    ),
+  );
+
+  void _openChatTools() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(
+      ChatToolPanel.show(
+        context,
+        onNewChat: _newChat,
+        destinations: [
+          if (widget.chatRef.taskId != null)
+            (
+              icon: Icons.hub_outlined,
+              title: '工作流与历史',
+              page: (_) => _workflowToolPage(),
+            ),
+          (
+            icon: Icons.monitor_heart_outlined,
+            title: '任务概览',
+            page: (_) => ChatToolPage(
+              title: '任务概览',
+              child: Consumer(
+                builder: (context, ref, _) => _taskOverviewBody(context, ref),
+              ),
+            ),
+          ),
+          (
+            icon: Icons.folder_open_outlined,
+            title: '文件树',
+            page: (context) =>
+                _fileTreeScreen(closePanel: ChatToolPanel.of(context)?.close),
+          ),
+          (
+            icon: Icons.data_usage_outlined,
+            title: '用量详情',
+            page: (_) => _usageToolPage(),
+          ),
+          (
+            icon: Icons.settings_outlined,
+            title: '设置',
+            page: (_) => const SettingsScreen(),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _openUsageDetails(BuildContext context) => UsageDetailSheet.show(
     context,
     tokenUsage: ref.read(chatProvider(widget.chatRef)).tokenUsage,
@@ -1515,124 +1583,286 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (sheetContext) => Consumer(
-        builder: (context, ref, _) {
-          final current = ref.watch(chatProvider(widget.chatRef));
-          final active = workflowRunsFor(
-            current,
-          ).values.where((r) => r.isActive).toList();
-          final done = current.plan
-              .where((p) => p.status == TodoStatus.completed)
-              .length;
-          final waiting =
-              current.pendingPermissions.length +
-              (current.pendingQuestion == null ? 0 : 1);
-          void afterClose(Future<void> Function() open) {
-            Navigator.of(sheetContext).pop();
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) open();
-            });
-          }
+      builder: (_) => FractionallySizedBox(
+        heightFactor: .58,
+        child: Consumer(
+          builder: (context, ref, _) => _taskOverviewBody(context, ref),
+        ),
+      ),
+    );
+  }
 
-          return FractionallySizedBox(
-            heightFactor: .58,
-            child: SafeArea(
-              top: false,
-              child: ListView(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                children: [
-                  ListTile(
-                    title: const Text('任务概览'),
-                    subtitle: Text(
-                      current.sessionTitle ??
-                          (widget.chatRef.taskId == null ? '当前会话' : '当前任务'),
-                    ),
-                  ),
-                  ListTile(
-                    leading: const Icon(Icons.timelapse_outlined),
-                    title: Text(
-                      waiting > 0
-                          ? '等你确认 · $waiting'
-                          : current.isResponding
-                          ? '正在工作'
-                          : '当前空闲',
-                    ),
-                    subtitle: current.plan.isEmpty
-                        ? null
-                        : Text('任务清单 $done/${current.plan.length}'),
-                    onTap: () {
-                      Navigator.of(sheetContext).pop();
-                      _scrollToBottom();
-                    },
-                  ),
-                  for (final run in active.take(3))
-                    ListTile(
-                      leading: const Icon(Icons.hub_outlined),
-                      title: Text(run.label),
-                      subtitle: Text(
-                        [
-                          run.statusLabel,
-                          if (run.currentPhase.isNotEmpty &&
-                              run.currentPhase != run.label)
-                            run.currentPhase,
-                          if (run.total > 0)
-                            '${run.settled}/${run.total} 节点已结束',
-                        ].join(' · '),
-                      ),
-                      onTap: () => afterClose(
-                        () => Navigator.of(this.context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => WorkflowRunDetail(
+  Widget _taskOverviewBody(BuildContext context, WidgetRef ref) {
+    final panel = ChatToolPanel.of(context);
+    final inPanel = panel != null;
+    final current = ref.watch(chatProvider(widget.chatRef));
+    final active = workflowRunsFor(
+      current,
+    ).values.where((r) => r.isActive).toList();
+    final done = current.plan
+        .where((p) => p.status == TodoStatus.completed)
+        .length;
+    final waiting =
+        current.pendingPermissions.length +
+        (current.pendingQuestion == null ? 0 : 1);
+    void afterClose(Future<void> Function() open) {
+      Navigator.of(context).pop();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) open();
+      });
+    }
+
+    return SafeArea(
+      top: false,
+      child: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        children: [
+          ListTile(
+            title: Text(inPanel ? '当前会话' : '任务概览'),
+            subtitle: Text(
+              current.sessionTitle ??
+                  (widget.chatRef.taskId == null ? '当前会话' : '当前任务'),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.timelapse_outlined),
+            title: Text(
+              waiting > 0
+                  ? '等你确认 · $waiting'
+                  : current.isResponding
+                  ? '正在工作'
+                  : '当前空闲',
+            ),
+            subtitle: current.plan.isEmpty
+                ? null
+                : Text('任务清单 $done/${current.plan.length}'),
+            onTap: () {
+              if (panel == null) {
+                Navigator.of(context).pop();
+              } else {
+                panel.close();
+              }
+              _scrollToBottom();
+            },
+          ),
+          for (final run in active.take(3))
+            ListTile(
+              leading: const Icon(Icons.hub_outlined),
+              title: Text(run.label),
+              subtitle: Text(
+                [
+                  run.statusLabel,
+                  if (run.currentPhase.isNotEmpty &&
+                      run.currentPhase != run.label)
+                    run.currentPhase,
+                  if (run.total > 0) '${run.settled}/${run.total} 节点已结束',
+                ].join(' · '),
+              ),
+              onTap: () {
+                final detail = WorkflowRunDetail(
+                  chat: widget.chatRef,
+                  initial: run,
+                );
+                if (inPanel) {
+                  ChatToolPanel.push<void>(context, (_) => detail);
+                } else {
+                  afterClose(
+                    () => Navigator.of(
+                      this.context,
+                    ).push(MaterialPageRoute<void>(builder: (_) => detail)),
+                  );
+                }
+              },
+            ),
+          if (widget.chatRef.taskId != null)
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('工作流与历史'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                if (inPanel) {
+                  ChatToolPanel.push<void>(context, (_) => _workflowToolPage());
+                } else {
+                  afterClose(() => _openWorkflows(this.context));
+                }
+              },
+            ),
+          ListTile(
+            leading: const Icon(Icons.data_usage_outlined),
+            title: const Text('用量详情'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              if (inPanel) {
+                ChatToolPanel.push<void>(context, (_) => _usageToolPage());
+              } else {
+                afterClose(() => _openUsageDetails(this.context));
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  ({
+    List<WorkflowRun> workflows,
+    List<SubagentPart> agents,
+    List<V4BackgroundWork> terminals,
+  })
+  _activeWork(ChatState state) {
+    final workflows = workflowRunsFor(
+      state,
+    ).values.where((run) => run.status == 'running').toList();
+    final workflowActors = {
+      for (final run in workflows)
+        for (final actor in workflowActorsFor(run, const []))
+          if (actor['sessionId'] is String) actor['sessionId'] as String,
+    };
+    return (
+      workflows: workflows,
+      agents: liveSubagentsFor(state)
+          .where((agent) => !workflowActors.contains(agent.childSessionId))
+          .toList(),
+      terminals: state.backgroundWorks
+          .where((work) => work.kind == 'bash' && work.status == 'running')
+          .toList(),
+    );
+  }
+
+  void _openActiveWork(BuildContext context) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(
+      ChatToolPanel.show(
+        context,
+        destinations: const [],
+        rootPage: (_) => ChatToolPage(
+          title: '活跃任务',
+          child: Consumer(
+            builder: (context, ref, _) {
+              final provider = chatProvider(widget.chatRef);
+              final work = _activeWork(ref.watch(provider));
+              return SafeArea(
+                top: false,
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 20),
+                  children: [
+                    if (work.workflows.isEmpty &&
+                        work.agents.isEmpty &&
+                        work.terminals.isEmpty)
+                      const ListTile(title: Text('没有正在运行的任务')),
+                    if (work.workflows.isNotEmpty) ...[
+                      const ListTile(dense: true, title: Text('工作流')),
+                      for (final run in work.workflows)
+                        ListTile(
+                          leading: const Icon(Icons.hub_outlined),
+                          title: Text(run.label),
+                          subtitle: Text(
+                            run.currentPhase.isEmpty
+                                ? run.statusLabel
+                                : run.currentPhase,
+                          ),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => ChatToolPanel.push<void>(
+                            context,
+                            (_) => WorkflowRunDetail(
                               chat: widget.chatRef,
                               initial: run,
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                  if (widget.chatRef.taskId != null)
-                    ListTile(
-                      leading: const Icon(Icons.history),
-                      title: const Text('工作流与历史'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () =>
-                          afterClose(() => _openWorkflows(this.context)),
-                    ),
-                  ListTile(
-                    leading: const Icon(Icons.data_usage_outlined),
-                    title: const Text('用量详情'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () =>
-                        afterClose(() => _openUsageDetails(this.context)),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
+                    ],
+                    if (work.agents.isNotEmpty) ...[
+                      const ListTile(dense: true, title: Text('独立子智能体')),
+                      for (final agent in work.agents)
+                        ListTile(
+                          leading: const Icon(Icons.account_tree_outlined),
+                          title: Text(
+                            agent.subagentType.isEmpty
+                                ? '子智能体'
+                                : agent.subagentType,
+                          ),
+                          subtitle: Text(
+                            agent.summaryText.isEmpty
+                                ? (agent.status == 'blocked' ? '等待中' : '运行中')
+                                : agent.summaryText,
+                          ),
+                          trailing: agent.childSessionId == null
+                              ? null
+                              : const Icon(Icons.chevron_right),
+                          onTap: agent.childSessionId == null
+                              ? null
+                              : () => ChatToolPanel.push<void>(
+                                  context,
+                                  (_) => WorkflowActorSession(
+                                    chat: widget.chatRef,
+                                    sessionId: agent.childSessionId!,
+                                    name: agent.subagentType.isEmpty
+                                        ? '子智能体'
+                                        : agent.subagentType,
+                                    phase: '',
+                                    live: true,
+                                  ),
+                                ),
+                        ),
+                    ],
+                    if (work.terminals.isNotEmpty) ...[
+                      const ListTile(dense: true, title: Text('后台终端')),
+                      for (final terminal in work.terminals)
+                        ListTile(
+                          leading: const Icon(Icons.terminal_outlined),
+                          title: Text(
+                            terminal.title.isEmpty
+                                ? terminal.workId
+                                : terminal.title,
+                          ),
+                          trailing: TextButton(
+                            onPressed: () async {
+                              final stop = await showDialog<bool>(
+                                context: context,
+                                useRootNavigator: false,
+                                builder: (dialogContext) => AlertDialog(
+                                  title: const Text('停止后台终端？'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dialogContext, false),
+                                      child: const Text('继续运行'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dialogContext, true),
+                                      child: const Text('停止终端'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (stop == true && context.mounted) {
+                                ref
+                                    .read(provider.notifier)
+                                    .cancelBackgroundWork(terminal.workId);
+                              }
+                            },
+                            child: const Text('停止'),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildComposerStatus(
-    BuildContext context,
-    ChatState state,
-    ThemeData theme,
-  ) {
-    int runningTerminals(ChatState s) => s.backgroundWorks
-        .where((w) => w.kind == 'bash' && w.status == 'running')
-        .length;
-
+  Widget _buildComposerStatus(BuildContext context, ChatState state) {
+    final work = _activeWork(state);
     return ComposerStatusBar(
       plan: state.plan,
       responding: state.isResponding,
-      active: liveSubagentsFor(state).length + runningTerminals(state),
-      activeWorkflows: workflowRunsFor(
-        state,
-      ).values.where((r) => r.status == 'running').length,
-      onWorkflows: widget.chatRef.taskId == null
-          ? null
-          : () => _openWorkflows(context),
+      active:
+          work.workflows.length + work.agents.length + work.terminals.length,
       onPlan: () => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
@@ -1643,43 +1873,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
           ),
         ),
       ),
-      onAgents: () => showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (_) => Consumer(
-          builder: (sheetContext, ref, child) {
-            final current = ref.watch(chatProvider(widget.chatRef));
-            return RunningWorksSheet(
-              subagents: liveSubagentsFor(current),
-              bashWorks: current.backgroundWorks
-                  .where((w) => w.kind == 'bash' && w.status == 'running')
-                  .toList(),
-              theme: theme,
-              onOpenSubagent: (part) {
-                if (!mounted || part.childSessionId == null) return;
-                Navigator.of(sheetContext).pop();
-                final nodes = buildExecutionNodes([part]);
-                if (nodes.isEmpty) return;
-                showExecutionDetail(
-                  context,
-                  nodes.first,
-                  theme,
-                  onLoadChildren: (id) => this.ref
-                      .read(chatProvider(widget.chatRef).notifier)
-                      .loadSubagentChildren(id),
-                  onLiveRefresh: (id) => this.ref
-                      .read(chatProvider(widget.chatRef).notifier)
-                      .refreshSubagentDetail(id),
-                );
-              },
-              onCancelBash: (work) => ref
-                  .read(chatProvider(widget.chatRef).notifier)
-                  .cancelBackgroundWork(work.workId),
-            );
-          },
-        ),
-      ),
+      onAgents: () => _openActiveWork(context),
     );
   }
 
