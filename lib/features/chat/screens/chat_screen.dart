@@ -56,7 +56,7 @@ import '../../../shared/widgets/reveal_drawer.dart';
 import '../../git/screens/git_screen.dart';
 import '../../files/screens/file_tree_screen.dart';
 import '../../../providers/git_provider.dart'
-    show GitRef, gitAvailabilityProvider;
+    show GitRef, gitAvailabilityProvider, composerGitStatsProvider;
 import '../../../providers/file_tree_provider.dart';
 
 /// AI 对话页 — 核心交互界面 (实测对接 2026-06-15)
@@ -962,30 +962,13 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
             MaterialPageRoute<void>(builder: (_) => _fileTreeScreen()),
           );
         },
-        // Git 工具全屏页 (查看更改/分支/历史/提交/推送)
-        // Git 工具入口: 对齐网页端「顶部 Git 操作入口可用性」— 非 git 项目
-        // (git 不可用/不在仓库内) 不显示胶囊; 探测中/失败也隐藏 (null)。
         onOpenGit:
             ref
                     .watch(gitAvailabilityProvider(widget.workspacePath))
-                    .valueOrNull !=
+                    .valueOrNull ==
                 true
-            ? null
-            : () {
-                // 推页前清焦点: 避免返回时残留焦点导致键盘自动弹起
-                FocusManager.instance.primaryFocus?.unfocus();
-                Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => GitScreen(
-                      gitRef: GitRef(
-                        workspacePath: widget.workspacePath,
-                        workspaceIdentity: widget.chatRef.workspaceIdentity,
-                      ),
-                    ),
-                  ),
-                );
-              },
+            ? _openGitTools
+            : null,
         onOpenSettings: () => context.push(AppRoutes.settings),
         // iOS: 状态栏带能量条数据 (围绕硬件灵动岛: 左=上下文, 右=套餐余量)
         islandGauge: Platform.isIOS
@@ -1856,13 +1839,48 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     );
   }
 
+  GitRef get _composerGitRef => GitRef(
+    workspacePath: widget.workspacePath,
+    workspaceIdentity: widget.chatRef.workspaceIdentity,
+  );
+
+  Future<void> _openGitTools() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => GitScreen(gitRef: _composerGitRef),
+      ),
+    );
+    if (mounted) ref.invalidate(composerGitStatsProvider(_composerGitRef));
+  }
+
   Widget _buildComposerStatus(BuildContext context, ChatState state) {
     final work = _activeWork(state);
+    final visible = ref.watch(composerShortcutsProvider);
+    final canShowChanges =
+        visible.contains(ComposerShortcut.files) &&
+        ref.watch(gitAvailabilityProvider(widget.workspacePath)).valueOrNull ==
+            true;
+    if (canShowChanges) {
+      ref.listen(chatProvider(widget.chatRef).select((s) => s.isResponding), (
+        previous,
+        responding,
+      ) {
+        if (previous == true && !responding) {
+          ref.invalidate(composerGitStatsProvider(_composerGitRef));
+        }
+      });
+    }
     return ComposerStatusBar(
-      plan: state.plan,
+      plan: visible.contains(ComposerShortcut.plan) ? state.plan : const [],
       responding: state.isResponding,
-      active:
-          work.workflows.length + work.agents.length + work.terminals.length,
+      active: visible.contains(ComposerShortcut.active)
+          ? work.workflows.length + work.agents.length + work.terminals.length
+          : 0,
+      changes: canShowChanges
+          ? ref.watch(composerGitStatsProvider(_composerGitRef)).valueOrNull
+          : null,
+      onChanges: canShowChanges ? _openGitTools : null,
       onPlan: () => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,

@@ -105,6 +105,35 @@ final themeModeProvider = StateProvider<ThemeMode>((ref) => ThemeMode.dark);
 const kThemeModePrefKey = 'themeMode';
 
 /// 自动展开正在执行的过程，默认关闭，仅影响本机显示。
+enum ComposerShortcut {
+  plan('任务进度'),
+  active('活跃中'),
+  files('文件变更');
+
+  const ComposerShortcut(this.label);
+  final String label;
+}
+
+const kComposerShortcutsPrefKey = 'composerShortcutVisibility';
+const defaultComposerShortcuts = {
+  ComposerShortcut.plan,
+  ComposerShortcut.active,
+  ComposerShortcut.files,
+};
+final composerShortcutsProvider = StateProvider<Set<ComposerShortcut>>(
+  (ref) => defaultComposerShortcuts,
+);
+
+Set<ComposerShortcut> composerShortcutsFromPrefs(SharedPreferences prefs) {
+  final saved = prefs.get(kComposerShortcutsPrefKey);
+  if (saved is! List || saved.any((v) => v is! String))
+    return defaultComposerShortcuts;
+  return {
+    for (final item in ComposerShortcut.values)
+      if (saved.contains(item.name)) item,
+  };
+}
+
 const kAutoExpandExecutionPrefKey = 'autoExpandExecution';
 final autoExpandExecutionProvider = StateProvider<bool>((ref) => false);
 bool autoExpandExecutionFromPrefs(SharedPreferences prefs) =>

@@ -3,6 +3,9 @@ import 'dart:convert';
 
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:flutter/material.dart';
+
+import '../../../shared/widgets/chat_tool_panel.dart';
+import 'composer_shortcut_settings_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -270,6 +273,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         title: '主题',
                         value: themeModeLabel(ref.watch(themeModeProvider)),
                         onTap: () => _showThemePicker(context, ref),
+                      ),
+                      _SettingsRow(
+                        icon: Icons.view_week_outlined,
+                        title: '底部胶囊',
+                        onTap: () => ChatToolPanel.push<void>(
+                          context,
+                          (_) => const ComposerShortcutSettingsScreen(),
+                        ),
                       ),
                       _SettingsRow(
                         icon: Icons.psychology_outlined,
