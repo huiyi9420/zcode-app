@@ -90,21 +90,14 @@ final class NativeFilePreview: NSObject, QLPreviewControllerDataSource, WKNaviga
   }
 
   private func openHTML(_ html: String?, file: URL?) {
-    // No script, cookies, Dart bridge, network requests, or external navigation.
-    // Inline styles and data: images remain usable for self-contained reports.
-    let rules = """
-      [
-        {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
-        {"trigger":{"url-filter":"^about:blank$"},"action":{"type":"ignore-previous-rules"}},
-        {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}}
-      ]
-      """
+    // Keep preview documents inert. Opt in only to same-document links.
+    let rules = OfflineHTMLPreviewPolicy.contentRules
     guard let store = WKContentRuleListStore.default() else {
       fail("无法启动安全的网页预览")
       return
     }
     store.compileContentRuleList(
-      forIdentifier: "zcode-offline-preview-v2", encodedContentRuleList: rules
+      forIdentifier: "zcode-offline-preview-v3", encodedContentRuleList: rules
     ) { [weak self] ruleList, _ in
       DispatchQueue.main.async {
         guard let self else { return }
@@ -283,9 +276,34 @@ final class NativeFilePreview: NSObject, QLPreviewControllerDataSource, WKNaviga
        navigationAction.request.url?.absoluteString == "about:blank" {
       initialHTMLNavigation = false
       decisionHandler(.allow)
+    } else if OfflineHTMLPreviewPolicy.canFollowAnchor(navigationAction, current: webView.url) {
+      decisionHandler(.allow)
     } else {
       decisionHandler(.cancel)
     }
+  }
+}
+
+/// Same-document jumps do not turn a local preview into a browser. Keep page
+/// JavaScript, embedded navigation, other documents and network I/O disabled.
+enum OfflineHTMLPreviewPolicy {
+  static let contentRules = """
+    [
+      {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":"^about:blank$"},"action":{"type":"ignore-previous-rules"}},
+      {"trigger":{"url-filter":"^about:blank#"},"action":{"type":"ignore-previous-rules"}},
+      {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}}
+    ]
+    """
+
+  static func canFollowAnchor(_ action: WKNavigationAction, current: URL?) -> Bool {
+    guard action.navigationType == .linkActivated,
+          action.sourceFrame.isMainFrame,
+          action.targetFrame?.isMainFrame == true,
+          let current,
+          current.absoluteString == "about:blank" || current.absoluteString.hasPrefix("about:blank#"),
+          let destination = action.request.url else { return false }
+    return destination.absoluteString.hasPrefix("about:blank#")
   }
 }
 

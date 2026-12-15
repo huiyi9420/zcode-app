@@ -167,10 +167,13 @@ void main() {
 
       await tester.tap(find.byTooltip('更多').last);
       await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.close_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.chevron_right_rounded), findsWidgets);
       await tester.tap(find.text('工作流与历史'));
       await tester.pumpAndSettle();
       expect(find.text('当前会话的工作流'), findsOneWidget);
       expect(find.text('测试工作流'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_ios_new_rounded), findsOneWidget);
       await tester.tap(find.text('测试工作流'));
       await tester.pumpAndSettle();
       expect(find.text('工作流详情'), findsOneWidget);

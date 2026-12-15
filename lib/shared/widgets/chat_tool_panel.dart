@@ -1,4 +1,4 @@
-import 'package:flutter/cupertino.dart' show CupertinoPageRoute, CupertinoIcons;
+import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/material.dart';
 
 typedef ChatToolDestination = ({
@@ -21,7 +21,7 @@ class ChatToolPanel extends InheritedWidget {
     return panel == null
         ? null
         : IconButton(
-            icon: const Icon(CupertinoIcons.xmark, size: 18),
+            icon: const Icon(Icons.close_rounded, size: 18),
             tooltip: '关闭工具面板',
             onPressed: panel.close,
           );
@@ -31,7 +31,7 @@ class ChatToolPanel extends InheritedWidget {
       of(context) == null || !Navigator.canPop(context)
       ? null
       : IconButton(
-          icon: const Icon(CupertinoIcons.chevron_back, size: 20),
+          icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
           tooltip: '返回上一级',
           onPressed: () => Navigator.of(context).maybePop(),
         );
@@ -89,7 +89,7 @@ class ChatToolPanel extends InheritedWidget {
                                   leading: Icon(item.icon),
                                   title: Text(item.title),
                                   trailing: const Icon(
-                                    CupertinoIcons.chevron_forward,
+                                    Icons.chevron_right_rounded,
                                     size: 16,
                                   ),
                                   onTap: () =>
