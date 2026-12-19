@@ -10,10 +10,13 @@ import '../core/feedback/notification_sound.dart';
 import '../core/logging/app_logger.dart';
 import '../core/notifications/notification_service.dart';
 import '../core/services/device_info_service.dart';
+import '../core/relay/background_bash_output.dart';
 import '../core/relay/relay_client.dart';
 import '../core/relay/relay_events.dart';
 import '../core/relay/relay_protocol.dart';
 import '../core/relay/rpc_codec.dart';
+import '../core/relay/workflow_report_access.dart';
+import '../core/relay/workspace_file_search.dart' show WorkspaceSearchSelection;
 import '../data/models/workspace.dart';
 import 'app_providers.dart';
 
@@ -438,7 +441,10 @@ class ThoughtPart extends MessagePart {
 
   /// 思考耗时 (wire: reasoning.durationMs), 完成后才有
   final int? durationMs;
-  const ThoughtPart(this.text, {this.durationMs});
+
+  /// V4 明确区分流式与已结束；旧快照未提供状态。
+  final bool? isStreaming;
+  const ThoughtPart(this.text, {this.durationMs, this.isStreaming});
 }
 
 /// 工具调用片段 (web part type: "tool" / "tool-call")
@@ -649,6 +655,7 @@ class DisplayMessage {
   /// 轮次被打断 (turnHeader.state == completedInterrupted)。
   /// 对齐桌面端: 打断轮次无尾段正文 → 过程整轮展开不折叠。
   final bool interrupted;
+  final bool failed;
   final DateTime createdAt;
   final List<ToolActivity> activities; // AI 调用的工具 (按到达顺序)
   /// 按序片段 (匹配 web 客户端 parts[])。非空时 UI 据此交错渲染,
@@ -673,6 +680,9 @@ class DisplayMessage {
   /// header 缺 entityId (老数据) 时为 null, UI 回退工具活动刮取。
   final ({int rowId, String entityId})? fileChangesTarget;
 
+  /// Actual completed assistant-text row, never the turn header.
+  final ({int rowId, String entityId})? forkTarget;
+
   DisplayMessage({
     required this.id,
     required this.role,
@@ -681,6 +691,7 @@ class DisplayMessage {
     this.model,
     this.isStreaming = false,
     this.interrupted = false,
+    this.failed = false,
     this.activities = const [],
     this.parts = const [],
     this.attachments = const [],
@@ -688,6 +699,7 @@ class DisplayMessage {
     this.turnStartedAt,
     this.fileChanges,
     this.fileChangesTarget,
+    this.forkTarget,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -713,6 +725,7 @@ class DisplayMessage {
       model: model ?? this.model,
       isStreaming: isStreaming ?? this.isStreaming,
       interrupted: interrupted ?? this.interrupted,
+      failed: failed,
       activities: activities ?? this.activities,
       parts: parts ?? this.parts,
       attachments: attachments ?? this.attachments,
@@ -720,12 +733,61 @@ class DisplayMessage {
       turnStartedAt: turnStartedAt ?? this.turnStartedAt,
       fileChanges: fileChanges ?? this.fileChanges,
       fileChangesTarget: fileChangesTarget ?? this.fileChangesTarget,
+      forkTarget: forkTarget,
       createdAt: createdAt,
     );
   }
 }
 
 /// 对话状态
+enum ActivityOutcome { completed, failed, stopped }
+
+typedef ActivityResult = ({
+  String id,
+  String title,
+  String summary,
+  ActivityOutcome outcome,
+  String kind,
+  String? target,
+});
+
+ActivityOutcome? workflowActivityOutcome(String status) => switch (status) {
+  'completed' => ActivityOutcome.completed,
+  'errored' => ActivityOutcome.failed,
+  'stopped' => ActivityOutcome.stopped,
+  _ => null,
+};
+
+ActivityOutcome? agentActivityOutcome(String status) => switch (status) {
+  'success' => ActivityOutcome.completed,
+  'failed' => ActivityOutcome.failed,
+  'cancelled' => ActivityOutcome.stopped,
+  _ => null,
+};
+
+/// Only show a terminal desktop outcome. Recoverable attempts with a running
+/// control phase are not a final failure. Do not echo provider payloads.
+String? remoteFailureMessage(V4Control control) {
+  if (control.phase != 'error') return null;
+  final error = control.lastError;
+  final source = error['source'];
+  final code = error['code'];
+  final attribution = error['attribution'];
+  final status = attribution is Map ? attribution['statusCode'] : null;
+  if (code == 'provider_not_found' || code == 'model_not_found') {
+    return '当前模型或服务商不可用，请检查模型设置后再发送。';
+  }
+  if (source == 'provider') {
+    return switch (status) {
+      401 || 403 => '模型服务拒绝了请求，请检查身份验证或模型权限。',
+      429 => '模型服务返回 429，请稍后再试或检查服务商用量。',
+      _ => '模型请求失败，未收到可显示的原因。请重新发送，若反复出现可在桌面端查看详情。',
+    };
+  }
+  if (source == 'network') return '连接服务时出错，请检查网络后再试。';
+  return '本轮执行失败，未收到可显示的原因。可在桌面端查看详情。';
+}
+
 class ChatState {
   final List<DisplayMessage> messages;
   final bool isLoadingHistory;
@@ -781,15 +843,20 @@ class ChatState {
   /// 后台工作 (V4 snapshot.backgroundWorks / state patch: bash 终端 + 子代理)。
   /// 指示条只消费 kind=='bash' 且 status=='running' 的条目。
   final List<V4BackgroundWork> backgroundWorks;
+  final List<ActivityResult> recentActivityResults;
+  final bool canForkAssistant;
   final V4Subagents? subagents;
   final WorkflowRuns workflowRuns;
   final Map<String, WorkflowRun> journalWorkflowRuns;
+
+  final String? remoteExecutionError;
 
   const ChatState({
     this.messages = const [],
     this.isLoadingHistory = false,
     this.isResponding = false,
     this.error,
+    this.remoteExecutionError,
     this.activeTurnId,
     this.mode = 'build',
     this.thoughtLevel = 'max',
@@ -804,6 +871,8 @@ class ChatState {
     this.pendingPlan,
     this.queuedMessages = const [],
     this.backgroundWorks = const [],
+    this.recentActivityResults = const [],
+    this.canForkAssistant = false,
     this.subagents,
     this.workflowRuns = const WorkflowRuns(),
     this.journalWorkflowRuns = const {},
@@ -814,6 +883,8 @@ class ChatState {
     bool? isLoadingHistory,
     bool? isResponding,
     String? error,
+    String? remoteExecutionError,
+    bool replaceRemoteExecutionError = false,
     String? activeTurnId,
     String? mode,
     String? thoughtLevel,
@@ -828,6 +899,8 @@ class ChatState {
     Object? pendingPlan,
     List<QueuedMessage>? queuedMessages,
     List<V4BackgroundWork>? backgroundWorks,
+    List<ActivityResult>? recentActivityResults,
+    bool? canForkAssistant,
     V4Subagents? subagents,
     bool replaceSubagents = false,
     WorkflowRuns? workflowRuns,
@@ -838,13 +911,13 @@ class ChatState {
       isLoadingHistory: isLoadingHistory ?? this.isLoadingHistory,
       isResponding: isResponding ?? this.isResponding,
       error: error,
+      remoteExecutionError: replaceRemoteExecutionError
+          ? remoteExecutionError
+          : this.remoteExecutionError,
       activeTurnId: activeTurnId ?? this.activeTurnId,
       mode: mode ?? this.mode,
       thoughtLevel: thoughtLevel ?? this.thoughtLevel,
-      // thoughtLevels: 空列表 = 服务端未下发, 保留旧值 (有协议默认三级)
-      thoughtLevels: (thoughtLevels != null && thoughtLevels.isNotEmpty)
-          ? thoughtLevels
-          : this.thoughtLevels,
+      thoughtLevels: thoughtLevels ?? this.thoughtLevels,
       model: model ?? this.model,
       // pendingQuestion: sentinel 区分"不传"(保留旧值) 和"传null"(清空)
       pendingQuestion: identical(pendingQuestion, _clearPendingQuestion)
@@ -860,6 +933,9 @@ class ChatState {
       isPlanMode: isPlanMode ?? this.isPlanMode,
       queuedMessages: queuedMessages ?? this.queuedMessages,
       backgroundWorks: backgroundWorks ?? this.backgroundWorks,
+      recentActivityResults:
+          recentActivityResults ?? this.recentActivityResults,
+      canForkAssistant: canForkAssistant ?? this.canForkAssistant,
       subagents: replaceSubagents ? subagents : subagents ?? this.subagents,
       workflowRuns: workflowRuns ?? this.workflowRuns,
       journalWorkflowRuns: journalWorkflowRuns ?? this.journalWorkflowRuns,
@@ -908,6 +984,30 @@ const _clearPendingPlan = Object();
 /// sentinel: copyWith 传此对象表示"清空 pendingQuestion"
 const _clearPendingQuestion = Object();
 
+bool canForkConversation(Object? availability) {
+  final fork = availability is Map ? availability['fork'] : null;
+  return fork is Map && fork['allowed'] == true;
+}
+
+String parseForkSessionResult(
+  Map<String, dynamic> response,
+  String originalSession,
+) {
+  final status = response['status'];
+  final result = response['result'];
+  final id = result is Map && result['type'] == 'forkAssistant'
+      ? result['sessionId']
+      : null;
+  if ((status != 'accepted' && status != 'duplicate') ||
+      id is! String ||
+      id.trim().isEmpty ||
+      id != id.trim() ||
+      id == originalSession) {
+    throw StateError('桌面端没有返回有效的分叉会话');
+  }
+  return id;
+}
+
 /// 对话 Notifier
 class ChatNotifier extends StateNotifier<ChatState> {
   final RelayClient _relay;
@@ -940,9 +1040,216 @@ class ChatNotifier extends StateNotifier<ChatState> {
   /// SplayTreeMap: 按 rowId 升序迭代, 重建时免去每帧 O(n log n) 排序。
   final Map<int, V4Row> _rows = SplayTreeMap();
   String? _v4SubscriptionId;
+  bool _activityAwaitingSnapshot = true;
+  final _activitySeen = <String>{};
+  Timer? _activityExpiry;
+
+  void _addActivityResult(ActivityResult item) {
+    if (!_activitySeen.add(item.id)) return;
+    final merged = [...state.recentActivityResults, item];
+    state = state.copyWith(
+      recentActivityResults: List.unmodifiable(
+        merged.reversed.take(32).toList().reversed,
+      ),
+      error: state.error,
+    );
+    _activityExpiry?.cancel();
+    _activityExpiry = Timer(const Duration(minutes: 2), clearActivityResults);
+  }
+
+  void clearActivityResults() {
+    _activityExpiry?.cancel();
+    if (state.recentActivityResults.isNotEmpty) {
+      state = state.copyWith(
+        recentActivityResults: const [],
+        error: state.error,
+      );
+    }
+  }
+
+  bool _observeActivity = false;
+
+  void _recordAgentOutcome(V4Row row) {
+    if (!_observeActivity || row is! V4SubagentRow) return;
+    final outcome = agentActivityOutcome(row.status);
+    final child = row.childSessionId;
+    if (outcome == null || child == null || child.isEmpty) return;
+    final prior = _rows[row.rowId];
+    final wasLive =
+        prior is V4SubagentRow &&
+        (prior.childSessionId == null || prior.childSessionId == child) &&
+        (prior.status == 'running' || prior.status == 'blocked');
+    if (!wasLive &&
+        !(state.subagents?.running?.any((e) => e.childSessionId == child) ??
+            false)) {
+      return;
+    }
+    if (workflowRunsFor(state).values.any(
+      (run) => run.actors.any((actor) => actor['sessionId'] == child),
+    ))
+      return;
+    _addActivityResult((
+      id: 'agent:$child',
+      title: row.subagentType.isEmpty ? '子智能体' : row.subagentType,
+      outcome: outcome,
+      summary: row.summaryText,
+      kind: 'agent',
+      target: child,
+    ));
+  }
+
   String? _v4LogEpoch;
   int _v4Seq = 0;
   int _v4Revision = 0;
+  int _modelConfigRevision = 0;
+
+  // These operations share a session revision and must reach the host in order.
+  Future<void> _turnCommands = Future<void>.value();
+  bool _modelConfigFailed = false;
+  bool _stopFailed = false;
+  String? _stoppedTurn;
+  DateTime? _protectAfterStop;
+
+  Future<T> _serializeTurn<T>(Future<T> Function() next) {
+    final result = _turnCommands.then((_) => next());
+    _turnCommands = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
+  String? get _latestTurnId => _rows.values
+      .whereType<V4TurnHeaderRow>()
+      .fold<V4TurnHeaderRow?>(
+        null,
+        (latest, row) =>
+            latest == null || row.rowId > latest.rowId ? row : latest,
+      )
+      ?.turnId;
+
+  bool _isPreviousStop(V4Control control) =>
+      control.phase == 'completedInterrupted' &&
+      _stoppedTurn != null &&
+      _stoppedTurn == _latestTurnId &&
+      (_protectAfterStop?.isAfter(DateTime.now()) ?? false);
+
+  void _protectNewTurn() {
+    _protectAfterStop = _stoppedTurn == null
+        ? null
+        : DateTime.now().add(const Duration(seconds: 8));
+  }
+
+  static (String, String)? _modelIdentity(String? id) {
+    if (id == null) return null;
+    final slash = id.indexOf('/');
+    return slash > 0 && slash < id.length - 1
+        ? (id.substring(0, slash), id.substring(slash + 1))
+        : null;
+  }
+
+  Future<List<String>?> _reasoningOptions(String id) async {
+    final identity = _modelIdentity(id);
+    if (identity == null) return null;
+    final view = await _relay.getModelSelectionView();
+    final providers = view['providers'];
+    if (providers is! List) return null;
+    for (final provider in providers.whereType<Map>()) {
+      if (provider['providerId'] != identity.$1 || provider['models'] is! List)
+        continue;
+      for (final model in (provider['models'] as List).whereType<Map>()) {
+        if (model['modelId'] != identity.$2) continue;
+        final cfg = model['config'];
+        final opts = cfg is Map ? cfg['optionSpecs'] : null;
+        final reasoning = opts is Map ? opts['reasoningLevel'] : null;
+        final values = reasoning is Map ? reasoning['values'] : null;
+        if (values is List)
+          return values
+              .whereType<String>()
+              .where((v) => v.isNotEmpty)
+              .toSet()
+              .toList();
+      }
+    }
+    return null;
+  }
+
+  void _requireAck(Map<String, dynamic> reply) {
+    if (!const {'accepted', 'noop', 'duplicate'}.contains(reply['status'])) {
+      throw StateError('桌面端未确认命令');
+    }
+  }
+
+  bool _canSendConfiguredTurn() {
+    if (_disposedNotifier) return false;
+    if (_stopFailed || _modelConfigFailed) {
+      state = state.copyWith(
+        error: _stopFailed ? '桌面端未确认停止，请重试停止后再发送' : '模型设置未确认，请重新选择模型或思考级别后再发送',
+      );
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _changeTurnConfig(String? model, {String? level}) async {
+    if (_disposedNotifier || _stopFailed) return;
+    try {
+      final identity = _modelIdentity(model);
+      if (identity == null || model == null) throw StateError('请先选择模型');
+      if (!_modelConfigFailed &&
+          model == state.model &&
+          (level == null || level == state.thoughtLevel))
+        return;
+      final levels = model == state.model && state.thoughtLevels.isNotEmpty
+          ? state.thoughtLevels
+          : await _reasoningOptions(model);
+      if (_disposedNotifier) return;
+      if (levels == null ||
+          levels.isEmpty ||
+          (level != null && !levels.contains(level))) {
+        throw StateError('无法确认目标模型的思考级别');
+      }
+      final effective =
+          level ??
+          (model == state.model && levels.contains(state.thoughtLevel)
+              ? state.thoughtLevel
+              : levels.last);
+      final epoch = _v4LogEpoch;
+      if (_taskId != null) {
+        final reply = await _sendV4Command(
+          'switchModelConfig',
+          payload: {
+            'provider': identity.$1,
+            'model': identity.$2,
+            'thought': effective,
+          },
+        );
+        _requireAck(reply);
+        final revision = reply['revisionAtDecision'];
+        if (epoch != null && _v4LogEpoch != epoch ||
+            revision is int && revision > 0 && revision < _v4Revision) {
+          throw StateError('会话设置已更新，请重试');
+        }
+        if (revision is int && revision > _modelConfigRevision)
+          _modelConfigRevision = revision;
+      }
+      if (_disposedNotifier) return;
+      state = state.copyWith(
+        model: model,
+        thoughtLevel: effective,
+        thoughtLevels: levels,
+      );
+      if (level == null) _preferredModelSetter(model);
+      _modelConfigFailed = false;
+    } catch (_) {
+      _modelConfigFailed = true;
+      if (!_disposedNotifier) {
+        state = state.copyWith(
+          error: level == null ? '模型未切换，请重新选择' : '思考级别未更新，请重新选择',
+        );
+      }
+    }
+  }
 
   // ── 增量重建: 已完成轮次缓存 + 脏水位 ──
   // 旧轮次的 rows 不可变 (只会在尾部追加/就地更新), 全量重扫纯属浪费。
@@ -1044,9 +1351,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       baseLogEpoch: _v4LogEpoch,
     );
     final rev = resp['revisionAtDecision'];
-    if (rev is int && rev > 0) {
-      _v4Revision = rev;
-    }
+    if (rev is int) _trackRevision(rev);
     return resp;
   }
 
@@ -1080,6 +1385,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _rpcReadySub = _relay.onRpcReadyChange.listen((ready) {
       if (ready && _taskId != null && _initDone && !_initRunning) {
         appLog.i('[Chat] RPC ready (重连后), 重新订阅 V4 事件流...');
+        _activityAwaitingSnapshot = true;
+        clearActivityResults();
         _frameSub?.cancel();
         _frameSub = null;
         _resubscribe();
@@ -1126,6 +1433,42 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
   /// 切换代理模式
   /// - 新会话 (_taskId==null): 仅更新本地 state, 首发消息 createSession 时带上
+  bool _forkInFlight = false;
+
+  Future<String> forkAssistant(({int rowId, String entityId}) target) async {
+    final original = _taskId;
+    final epoch = _v4LogEpoch;
+    final source = _rows[target.rowId];
+    if (_forkInFlight ||
+        !state.canForkAssistant ||
+        original == null ||
+        epoch == null ||
+        epoch.isEmpty ||
+        source is! V4AssistantTextRow ||
+        source.state != 'complete' ||
+        source.entityId != target.entityId ||
+        target.entityId.trim().isEmpty) {
+      throw StateError('当前回复不支持分叉');
+    }
+    _forkInFlight = true;
+    try {
+      final response = await _relay.sendConversationCommandV4(
+        workspacePath: _ref.workspacePath,
+        workspaceIdentity: _ref.workspaceIdentity,
+        commandType: 'forkAssistant',
+        sessionId: original,
+        baseRevision: _v4Revision,
+        baseLogEpoch: epoch,
+        payload: {
+          'target': {'rowId': target.rowId, 'entityId': target.entityId},
+        },
+      );
+      return parseForkSessionResult(response, original);
+    } finally {
+      _forkInFlight = false;
+    }
+  }
+
   /// V4 切换代理模式 — sendConversationCommandV4(switchCollaborationMode)
   Future<void> setMode(String mode) async {
     const valid = {'build', 'edit', 'yolo', 'plan'};
@@ -1151,34 +1494,12 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 
   /// V4 切换思考级别 — 合入 switchModelConfig
-  Future<void> setThoughtLevel(String level) async {
-    if (level != 'max' && level != 'medium' && level != 'nothink') return;
-    if (level == state.thoughtLevel) return;
-    final prev = state.thoughtLevel;
-    state = state.copyWith(thoughtLevel: level);
-    if (_taskId == null) return;
-    try {
-      final modelId = state.model ?? '';
-      final parts = modelId.split('/');
-      await _relay.sendConversationCommandV4(
-        workspacePath: _ref.workspacePath,
-        workspaceIdentity: _ref.workspaceIdentity,
-        commandType: 'switchModelConfig',
-        sessionId: _taskId,
-        baseRevision: _v4Revision,
-        baseLogEpoch: _v4LogEpoch,
-        // wire zod: payload 平铺 (外层包命令名会被拒)
-        payload: {
-          'provider': parts.length > 1 ? parts[0] : '',
-          'model': parts.length > 1 ? parts[1] : modelId,
-          'thought': level,
-        },
-      );
-    } catch (e) {
-      appLog.w('[Chat] 思考级别切换失败 ($level): $e');
-      state = state.copyWith(thoughtLevel: prev, error: '思考级别切换失败: $e');
-    }
-  }
+  Future<void> setThoughtLevel(String level) => _serializeTurn(
+    () => _changeTurnConfig(
+      state.model ?? (_taskId == null ? _preferredModelReader() : null),
+      level: level,
+    ),
+  );
 
   /// V4 压缩对话
   Future<void> compact() async {
@@ -1353,32 +1674,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 
   /// V4 切换模型
-  Future<void> setModel(String modelId) async {
-    final cur = _preferredModelReader();
-    if (modelId == cur) return;
-    _preferredModelSetter(modelId);
-    if (_taskId == null) return;
-    try {
-      final parts = modelId.split('/');
-      await _relay.sendConversationCommandV4(
-        workspacePath: _ref.workspacePath,
-        workspaceIdentity: _ref.workspaceIdentity,
-        commandType: 'switchModelConfig',
-        sessionId: _taskId,
-        baseRevision: _v4Revision,
-        baseLogEpoch: _v4LogEpoch,
-        // wire zod: payload 平铺 (外层包命令名会被拒)
-        payload: {
-          'provider': parts.length > 1 ? parts[0] : '',
-          'model': parts.length > 1 ? parts[1] : modelId,
-          'thought': state.thoughtLevel,
-        },
-      );
-    } catch (e) {
-      appLog.w('[Chat] 模型切换失败 ($modelId): $e');
-      state = state.copyWith(error: '模型切换失败: $e');
-    }
-  }
+  Future<void> setModel(String modelId) =>
+      _serializeTurn(() => _changeTurnConfig(modelId));
 
   Future<void> _init() async {
     state = state.copyWith(isLoadingHistory: true);
@@ -1812,6 +2109,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
     final config = snap.config;
     final control = snap.control;
+    if (control.isComplete || control.phase == 'error') _stopFailed = false;
     final usage = snap.usage?.contextWindow;
 
     // pendingInteractions → permissions (问题统一走 askQuestionFromInteractions)
@@ -1863,17 +2161,25 @@ class ChatNotifier extends StateNotifier<ChatState> {
     state = state.copyWith(
       isLoadingHistory: false,
       mode: config.mode,
-      thoughtLevel: config.thought,
-      thoughtLevels: config.thoughtLevels,
+      thoughtLevel: config.raw.containsKey('thought')
+          ? config.thought
+          : (config.modelId != state.model ? '' : null),
+      thoughtLevels: config.raw.containsKey('thoughtLevels')
+          ? config.thoughtLevels
+          : (config.modelId != state.model ? const <String>[] : null),
       model: config.modelId.isNotEmpty ? config.modelId : null,
       sessionTitle: snap.meta.title.isNotEmpty ? snap.meta.title : null,
-      isResponding: control.isRunning,
+      isResponding:
+          control.isRunning || (_isPreviousStop(control) && state.isResponding),
+      remoteExecutionError: remoteFailureMessage(control),
+      replaceRemoteExecutionError: true,
       plan: plan,
       pendingPermissions: perms,
       queuedMessages: snap.queue.items
           .map((e) => QueuedMessage(id: e.queueItemId, text: e.text))
           .toList(),
       backgroundWorks: snap.backgroundWorks,
+      canForkAssistant: canForkConversation(snap.raw['availability']),
       subagents: snap.subagents,
       workflowRuns: snap.workflowRuns,
       replaceSubagents: true,
@@ -1984,6 +2290,16 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
     if (frame.payload is V4SnapshotPayload) {
       final snap = (frame.payload as V4SnapshotPayload).snapshot;
+      if (_v4LogEpoch == snap.logEpoch &&
+          snap.revision > 0 &&
+          snap.revision < _modelConfigRevision)
+        return;
+      if (_v4LogEpoch != snap.logEpoch) {
+        _modelConfigRevision = 0;
+        clearActivityResults();
+        _activitySeen.clear();
+      }
+      _activityAwaitingSnapshot = false;
       final previousEpoch = _v4LogEpoch;
       final previousFirst = _rowsFirstRowId;
       final previousHasMore = _hasMoreOlder;
@@ -2061,8 +2377,17 @@ class ChatNotifier extends StateNotifier<ChatState> {
       }
     } else if (frame.payload is V4DeltasPayload) {
       final deltas = (frame.payload as V4DeltasPayload).deltas;
-      for (final d in deltas) {
-        _applyDelta(d);
+      _observeActivity =
+          !_activityAwaitingSnapshot &&
+          frame.subscriptionId == _v4SubscriptionId &&
+          (frame.toSeq == 0 || frame.toSeq > _v4Seq);
+      try {
+        for (final d in deltas) {
+          _applyDelta(d);
+        }
+      } finally {
+        if (_observeActivity && frame.toSeq > _v4Seq) _v4Seq = frame.toSeq;
+        _observeActivity = false;
       }
       // 高频流式增量 → 合并重建 (见 _scheduleRebuild)
       _scheduleRebuild();
@@ -2082,6 +2407,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
   void _applyDelta(V4Delta delta) {
     switch (delta) {
       case V4RowAppended(:final row):
+        _recordAgentOutcome(row);
         _rows[row.rowId] = row;
         _markDirtyRow(row);
         _trackRevision(row.revision);
@@ -2089,6 +2415,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
         _logTurnHeaderRow(row, 'delta-append');
         _invalidateSubagentChildrenCache(row);
       case V4RowUpserted(:final row):
+        _recordAgentOutcome(row);
         _rows[row.rowId] = row;
         _markDirtyRow(row);
         _trackRevision(row.revision);
@@ -2103,15 +2430,71 @@ class ChatNotifier extends StateNotifier<ChatState> {
         final row = _rows[rowId];
         if (row == null) return;
         final updated = _applyRowDelta(row, path, append);
+        _recordAgentOutcome(updated);
         _rows[rowId] = updated;
         _markDirtyRow(updated);
       case V4WorkflowDelta(:final raw):
         final updated = state.workflowRuns.apply(raw);
         if (!identical(updated, state.workflowRuns)) {
-          state = state.copyWith(workflowRuns: updated);
+          final runId = workflowText(raw['runId']);
+          final prior = state.workflowRuns.runs[runId];
+          final after = updated.runs[runId];
+          final outcome = after == null
+              ? null
+              : workflowActivityOutcome(after.status);
+          state = state.copyWith(workflowRuns: updated, error: state.error);
+          if (_observeActivity &&
+              prior?.isActive == true &&
+              after != null &&
+              outcome != null) {
+            _addActivityResult((
+              id: 'workflow:$runId',
+              title: after.label,
+              outcome: outcome,
+              summary: after.error.isNotEmpty ? after.error : after.result,
+              kind: 'workflow',
+              target: runId,
+            ));
+          }
         }
+      case V4ConfigUpdated(:final config):
+        _applyStatePatch({'config': config});
       case V4StateUpdated(:final patch, :final revision):
-        _applyStatePatch(patch);
+        final previouslyRunning =
+            _observeActivity && patch.containsKey('backgroundWorks')
+            ? state.backgroundWorks
+                  .where((e) => e.kind == 'bash' && e.status == 'running')
+                  .map((e) => e.workId)
+                  .toSet()
+            : const <String>{};
+        final patchRevision = (patch['revision'] as num?)?.toInt() ?? revision;
+        _applyStatePatch(
+          patchRevision > 0 && patchRevision < _modelConfigRevision
+              ? (Map<String, dynamic>.of(patch)..remove('config'))
+              : patch,
+        );
+        if (previouslyRunning.isNotEmpty) {
+          for (final work in state.backgroundWorks) {
+            if (work.kind != 'bash' || !previouslyRunning.contains(work.workId))
+              continue;
+            final outcome = switch (work.status) {
+              'completed' => ActivityOutcome.completed,
+              'failed' => ActivityOutcome.failed,
+              'cancelled' => ActivityOutcome.stopped,
+              _ => null,
+            };
+            if (outcome != null) {
+              _addActivityResult((
+                id: 'bash:${work.workId}',
+                title: work.title.isEmpty ? '后台终端' : work.title,
+                summary: '',
+                outcome: outcome,
+                kind: 'bash',
+                target: work.workId,
+              ));
+            }
+          }
+        }
         // state 变化 (队列增删等) 同样推进 revision
         if (revision > 0) _trackRevision(revision);
         final r = (patch['revision'] as num?)?.toInt();
@@ -2198,34 +2581,69 @@ class ChatNotifier extends StateNotifier<ChatState> {
   /// state.updated patch: 更新 control/config/usage 等
   void _applyStatePatch(Map<String, dynamic> patch) {
     final prevState = state;
+    if (patch.containsKey('availability')) {
+      final availability = patch['availability'];
+      if (availability == null ||
+          (availability is Map && availability.containsKey('fork'))) {
+        state = state.copyWith(
+          canForkAssistant: canForkConversation(availability),
+        );
+      }
+    }
     if (patch.containsKey('control')) {
       final ctrl = V4Control.fromJson(
         patch['control'] as Map<String, dynamic>? ?? {},
       );
       final wasResponding = state.isResponding;
-      if (ctrl.isRunning) {
-        // running 到达即生效; 取消可能挂起的"完成确认"
+      if (ctrl.isComplete || ctrl.phase == 'error') _stopFailed = false;
+      if (ctrl.phase == 'error') {
         _respondingFallTimer?.cancel();
         _respondingFallTimer = null;
-        if (!wasResponding) state = state.copyWith(isResponding: true);
-      } else if (wasResponding) {
-        // ★ 闪断防抖: turn 间隙/权限等待/排队切换时, host 会短暂下发
-        //   非 running 的 control patch。立即落 false 会把乐观用户消息和
-        //   "思考中"占位删掉再建回 → 列表尾部高度骤变, 视口来回跳。
-        //   延迟确认; 期间回到 running 则当无事发生。
-        _respondingFallTimer?.cancel();
-        _respondingFallTimer = Timer(const Duration(milliseconds: 500), () {
+        final notice = remoteFailureMessage(ctrl);
+        final changed = state.remoteExecutionError != notice;
+        state = state.copyWith(
+          isResponding: false,
+          remoteExecutionError: notice,
+          replaceRemoteExecutionError: true,
+          error: state.error,
+        );
+        if ((changed || wasResponding) && _taskId != null) {
+          unawaited(_refreshTurnMetadata());
+        }
+      } else {
+        if (ctrl.raw.containsKey('phase') &&
+            state.remoteExecutionError != null) {
+          state = state.copyWith(
+            replaceRemoteExecutionError: true,
+            error: state.error,
+          );
+        }
+        if (ctrl.isRunning) {
+          // running 到达即生效; 取消可能挂起的"完成确认"
+          _respondingFallTimer?.cancel();
           _respondingFallTimer = null;
-          if (!state.isResponding || _disposedNotifier) return;
-          state = state.copyWith(isResponding: false);
-          // ★ 任务完成提示音: 仅「运行 → 完成」的防抖确认路径响
-          //   (stop/错误路径直接落 false 不经过这里; 用户先 stop 则上面
-          //   isResponding 守卫已 early-return)。对齐桌面端完成提示音。
-          _playSound();
-          // ★ 运行 → 完成: 补读尾部行, 取回 turnHeader 的 endedAt/activeMs
-          //   (否则完成轮次算不出 workedMs, 状态行只能显示"已处理")
-          if (_taskId != null) unawaited(_refreshTurnMetadata());
-        });
+          if (!wasResponding) state = state.copyWith(isResponding: true);
+        } else if (wasResponding &&
+            ctrl.raw.containsKey('phase') &&
+            !_isPreviousStop(ctrl)) {
+          // ★ 闪断防抖: turn 间隙/权限等待/排队切换时, host 会短暂下发
+          //   非 running 的 control patch。立即落 false 会把乐观用户消息和
+          //   "思考中"占位删掉再建回 → 列表尾部高度骤变, 视口来回跳。
+          //   延迟确认; 期间回到 running 则当无事发生。
+          _respondingFallTimer?.cancel();
+          _respondingFallTimer = Timer(const Duration(milliseconds: 500), () {
+            _respondingFallTimer = null;
+            if (!state.isResponding || _disposedNotifier) return;
+            state = state.copyWith(isResponding: false);
+            // 只有桌面明确确认成功才播放完成音。idle 或停止并不等于成功。
+            if (ctrl.phase == 'completedSuccess' && ctrl.lastError.isEmpty) {
+              _playSound();
+            }
+            // ★ 运行 → 完成: 补读尾部行, 取回 turnHeader 的 endedAt/activeMs
+            //   (否则完成轮次算不出 workedMs, 状态行只能显示"已处理")
+            if (_taskId != null) unawaited(_refreshTurnMetadata());
+          });
+        }
       }
     }
     if (patch.containsKey('config')) {
@@ -2233,9 +2651,17 @@ class ChatNotifier extends StateNotifier<ChatState> {
         patch['config'] as Map<String, dynamic>? ?? {},
       );
       state = state.copyWith(
-        mode: cfg.mode,
-        thoughtLevel: cfg.thought,
-        thoughtLevels: cfg.thoughtLevels,
+        mode: cfg.raw.containsKey('mode') ? cfg.mode : null,
+        thoughtLevel: cfg.raw.containsKey('thought')
+            ? cfg.thought
+            : (cfg.modelId.isNotEmpty && cfg.modelId != state.model
+                  ? ''
+                  : null),
+        thoughtLevels: cfg.raw.containsKey('thoughtLevels')
+            ? cfg.thoughtLevels
+            : (cfg.modelId.isNotEmpty && cfg.modelId != state.model
+                  ? const <String>[]
+                  : null),
         model: cfg.modelId.isNotEmpty ? cfg.modelId : state.model,
       );
     }
@@ -2404,6 +2830,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     var contentBuf = StringBuffer();
     var thoughtBuf = StringBuffer();
     var lastTextState = '';
+    ({int rowId, String entityId})? forkTarget;
     var anyToolRunning = false;
     // 本轮累积的最大 rowId (缓存条目的 extent, 复用判据)
     var turnMaxRowId = 0;
@@ -2421,8 +2848,11 @@ class ChatNotifier extends StateNotifier<ChatState> {
       // 中断完成态是权威信号: 打断时行状态可能永远停在 streaming
       // (服务端不下发终态), 不压制的话该轮永远显示"思考中"。
       final interruptedTurn = header?.isInterrupted ?? false;
+      final failedTurn = header?.isFailed ?? false;
       final isRunning =
           !olderTurn &&
+          state.remoteExecutionError == null &&
+          !failedTurn &&
           !interruptedTurn &&
           ((header?.isRunning ?? false) ||
               lastTextState == 'streaming' ||
@@ -2432,7 +2862,10 @@ class ChatNotifier extends StateNotifier<ChatState> {
       // 统一由紧贴 user 的占位与真实内容轮承担。
       // (thought 非空的"思考中"轮不是空壳, 正常产出)
       final hasBody =
-          parts.isNotEmpty || thoughtBuf.isNotEmpty || contentBuf.isNotEmpty;
+          failedTurn ||
+          parts.isNotEmpty ||
+          thoughtBuf.isNotEmpty ||
+          contentBuf.isNotEmpty;
       if (!hasBody) {
         header = null;
         return;
@@ -2454,6 +2887,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
           contentBuf = StringBuffer();
           thoughtBuf = StringBuffer();
           lastTextState = '';
+          forkTarget = null;
           anyToolRunning = false;
           turnMaxRowId = 0;
           return;
@@ -2484,6 +2918,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
         model: null,
         isStreaming: isRunning,
         interrupted: header?.isInterrupted ?? false,
+        failed: failedTurn,
+        forkTarget: isRunning ? null : forkTarget,
         activities: activities,
         parts: parts,
         workedMs: worked,
@@ -2501,7 +2937,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
             ? null
             : DateTime.fromMillisecondsSinceEpoch(header!.startedAt!),
       );
-      if (!isRunning) {
+      if (!isRunning && !(header?.isRunning == true && !olderTurn)) {
         _stableTurns[id] = (m, turnMaxRowId);
         liveTurnIds.add(id);
       }
@@ -2512,6 +2948,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       contentBuf = StringBuffer();
       thoughtBuf = StringBuffer();
       lastTextState = '';
+      forkTarget = null;
       anyToolRunning = false;
       turnMaxRowId = 0;
     }
@@ -2544,6 +2981,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
             contentBuf = StringBuffer();
             thoughtBuf = StringBuffer();
             lastTextState = '';
+            forkTarget = null;
             anyToolRunning = false;
             turnMaxRowId = 0;
           } else {
@@ -2585,6 +3023,13 @@ class ChatNotifier extends StateNotifier<ChatState> {
             contentBuf.write(row.text);
           }
           lastTextState = row.state;
+          final entityId = row.entityId;
+          if (row.text.isNotEmpty && row.state == 'complete') {
+            forkTarget =
+                row.rowId > 0 && entityId != null && entityId.trim().isNotEmpty
+                ? (rowId: row.rowId, entityId: entityId)
+                : null;
+          }
           turnMaxRowId = row.rowId;
         case V4ReasoningRow():
           if (skipping) {
@@ -2594,7 +3039,13 @@ class ChatNotifier extends StateNotifier<ChatState> {
           }
           if (row.text.isEmpty) continue;
           ensureTurn(row.turnId);
-          parts.add(ThoughtPart(row.text, durationMs: row.durationMs));
+          parts.add(
+            ThoughtPart(
+              row.text,
+              durationMs: row.durationMs,
+              isStreaming: row.state == 'streaming',
+            ),
+          );
           thoughtBuf.write(row.text);
           turnMaxRowId = row.rowId;
         case V4ToolCallRow():
@@ -2792,28 +3243,161 @@ class ChatNotifier extends StateNotifier<ChatState> {
   /// sendText payload 构造 — 3.17 抓包实证: 网页端随每条消息同步当前
   /// 模式/计划开关/模型选择 (服务端可中途应用); genUiContext 为 Gen UI
   /// 状态关联, app 无 Gen UI 恒空列表。思考等级 app 未暴露, 不带 options。
-  Map<String, dynamic> _sendTextPayload(String text) {
-    final model = _preferredModelReader();
-    final idx = model?.indexOf('/') ?? -1;
+  Future<Map<String, dynamic>> _sendTextPayload(String text) async {
+    var model = state.model;
+    var level = state.thoughtLevel;
+    if (_taskId == null && model == null) {
+      model = _preferredModelReader();
+      try {
+        level = model == null
+            ? ''
+            : (await _reasoningOptions(model))?.lastOrNull ?? '';
+      } catch (_) {
+        level = ''; // If there is no verified preference, use the host default.
+      }
+    }
+    final identity = _modelIdentity(model);
     return {
       'text': text,
       'mode': state.mode,
       'planEnabled': state.isPlanMode,
-      if (model != null && idx > 0)
+      if (identity != null &&
+          level.isNotEmpty &&
+          (state.thoughtLevels.isEmpty ||
+              model != state.model ||
+              state.thoughtLevels.contains(level)))
         'modelSelection': {
-          'providerId': model.substring(0, idx),
-          'modelId': model.substring(idx + 1),
+          'providerId': identity.$1,
+          'modelId': identity.$2,
+          'options': {'reasoningLevel': level},
         },
       'genUiContext': const <String>[],
     };
   }
 
-  /// 发送消息
-  Future<void> sendMessage(String content) async {
-    appLog.d(
-      '[Chat] sendMessage: "${content.length > 100 ? '${content.substring(0, 100)}…' : content}" taskId=$_taskId model=${_preferredModelReader()} mode=${state.mode}',
+  /// Explicit composer send while the visible user-input question is pending.
+  /// Never decline a different question or any tool permission.
+  Future<bool> sendMessageSkippingQuestion(String content, String questionId) =>
+      _serializeTurn(() async {
+        if (content.trim().isEmpty || _creating || !_canSendConfiguredTurn()) {
+          return false;
+        }
+        if (!await _skipQuestionForMessage(questionId)) return false;
+        return _sendMessage(content);
+      });
+
+  Future<(bool, List<String?>)> sendAttachmentsSkippingQuestion(
+    String content,
+    List<PendingAttachment> attachments,
+    String questionId,
+  ) => _serializeTurn(() async {
+    if (content.trim().isEmpty ||
+        attachments.isEmpty ||
+        _creating ||
+        !_canSendConfiguredTurn() ||
+        !await _skipQuestionForMessage(questionId)) {
+      return (false, <String?>[]);
+    }
+    return _sendAttachments(content, attachments);
+  });
+
+  Future<bool> _skipQuestionForMessage(String questionId) async {
+    final pending = state.pendingQuestion;
+    if (pending == null) return !_disposedNotifier;
+    if (pending.callId != questionId) {
+      if (!_disposedNotifier) {
+        state = state.copyWith(error: '提问已更新，请确认后重新发送。');
+      }
+      return false;
+    }
+    final accepted = await _resolveInlineQuestion(questionId, decline: true);
+    if (!accepted || _disposedNotifier) return false;
+    if (state.pendingQuestion != null) {
+      state = state.copyWith(error: '收到新的提问，请确认后重新发送。');
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> answerInlineQuestion(
+    String questionId, {
+    bool decline = false,
+    Map<int, List<String>> selectedValues = const {},
+    Map<int, String> customAnswers = const {},
+  }) => _serializeTurn(() async {
+    await _resolveInlineQuestion(
+      questionId,
+      decline: decline,
+      selectedValues: selectedValues,
+      customAnswers: customAnswers,
     );
-    if (content.trim().isEmpty || _creating) return;
+  });
+
+  Future<bool> _resolveInlineQuestion(
+    String questionId, {
+    required bool decline,
+    Map<int, List<String>> selectedValues = const {},
+    Map<int, String> customAnswers = const {},
+  }) async {
+    final q = state.pendingQuestion;
+    final session = _taskId;
+    final epoch = _v4LogEpoch;
+    if (_disposedNotifier || q?.callId != questionId || session == null)
+      return false;
+    try {
+      final reply = await _relay.sendConversationCommandV4(
+        workspacePath: _ref.workspacePath,
+        workspaceIdentity: _ref.workspaceIdentity,
+        commandType: 'resolveInteraction',
+        sessionId: session,
+        baseRevision: _v4Revision,
+        baseLogEpoch: epoch,
+        payload: {
+          'interactionId': questionId,
+          'answer': decline
+              ? {'action': 'decline'}
+              : {
+                  'action': 'accept',
+                  'content': buildQuestionAnswerContent(
+                    q!.questions,
+                    selectedValues,
+                    customAnswers,
+                  ),
+                },
+        },
+      );
+      if (_disposedNotifier || _taskId != session || _v4LogEpoch != epoch)
+        return false;
+      if (reply['status'] == 'noop' &&
+          state.pendingQuestion?.callId == questionId) {
+        throw StateError('Question still pending');
+      }
+      _requireAck(reply);
+      if (state.pendingQuestion?.callId == questionId) {
+        state = state.copyWith(
+          pendingQuestion: _clearPendingQuestion,
+          error: null,
+        );
+      }
+      return true;
+    } catch (_) {
+      if (!_disposedNotifier && _taskId == session && _v4LogEpoch == epoch) {
+        state = state.copyWith(
+          error: decline ? '跳过提问未获桌面端确认，请重试' : '提交回答未获桌面端确认，请重试',
+        );
+      }
+      return false;
+    }
+  }
+
+  Future<bool> sendMessage(String content) =>
+      _serializeTurn(() => _sendMessage(content));
+
+  Future<bool> _sendMessage(String content) async {
+    if (content.trim().isEmpty || _creating || !_canSendConfiguredTurn())
+      return false;
+    final payload = await _sendTextPayload(content);
+    if (_disposedNotifier) return false;
 
     // 任务运行中发送 → 服务端排队 (followupMode=queue), 不本地拦截。
     // 此时消息进队列不进消息列表 (queue 状态到达后由队列条展示)。
@@ -2821,24 +3405,27 @@ class ChatNotifier extends StateNotifier<ChatState> {
     if (queued) {
       state = state.copyWith(error: null);
       try {
-        await _relay.sendConversationCommandV4(
-          workspacePath: _ref.workspacePath,
-          workspaceIdentity: _ref.workspaceIdentity,
-          commandType: 'sendText',
-          sessionId: _taskId,
-          payload: _sendTextPayload(content),
+        _requireAck(
+          await _relay.sendConversationCommandV4(
+            workspacePath: _ref.workspacePath,
+            workspaceIdentity: _ref.workspaceIdentity,
+            commandType: 'sendText',
+            sessionId: _taskId,
+            payload: payload,
+          ),
         );
-        appLog.d('[Chat] 已加入队列 (${content.length} 字)');
+        return true;
       } catch (e) {
         appLog.w('[Chat] 排队发送失败: $e');
-        state = state.copyWith(error: '发送失败: $e');
+        if (!_disposedNotifier) state = state.copyWith(error: '发送未确认，请检查连接后重试');
+        return false;
       }
-      return;
     }
 
     // 1. 立即显示用户消息 + "思考中"占位:
     // _rebuildMessagesFromRows 从 rows 重建会覆盖乐观插入的消息,
     // 因此用 _pendingUserText 让重建把未落行的用户消息补回来。
+    _protectNewTurn();
     _pendingUserText = content;
     _pendingUserTextAt = DateTime.now();
     _respondingFallTimer?.cancel();
@@ -2850,13 +3437,16 @@ class ChatNotifier extends StateNotifier<ChatState> {
       // 3. 新会话: 先 createSession 拿 taskId, 再订阅 + 发消息
       await _ensureSessionReady(taskTitle: content);
       // 4. V4 发送命令
-      await _relay.sendConversationCommandV4(
-        workspacePath: _ref.workspacePath,
-        workspaceIdentity: _ref.workspaceIdentity,
-        commandType: 'sendText',
-        sessionId: _taskId,
-        payload: _sendTextPayload(content),
+      _requireAck(
+        await _relay.sendConversationCommandV4(
+          workspacePath: _ref.workspacePath,
+          workspaceIdentity: _ref.workspaceIdentity,
+          commandType: 'sendText',
+          sessionId: _taskId,
+          payload: payload,
+        ),
       );
+      return true;
     } catch (e) {
       appLog.e('[Chat] 发送失败: $e');
       _pendingUserText = null;
@@ -2864,16 +3454,20 @@ class ChatNotifier extends StateNotifier<ChatState> {
       _pendingUserAttachments = const [];
       _respondingFallTimer?.cancel();
       _respondingFallTimer = null;
-      state = state.copyWith(isResponding: false, error: '发送失败: $e');
-      _rebuildMessagesFromRows();
+      _protectAfterStop = null;
+      if (!_disposedNotifier) {
+        state = state.copyWith(isResponding: false, error: '发送未确认，请检查连接后重试');
+        _rebuildMessagesFromRows();
+      }
+      return false;
     } finally {
       _creating = false;
     }
   }
 
   /// 新会话引导 (sendMessage / sendMessageWithAttachments 共用, 行为同原
-  /// sendMessage 内联块): bridge 复用 → 幂等握手 → createSession → 热切换
-  /// 模型 → 通知任务列表 → 订阅会话流。已有 taskId 时幂等直通。
+  /// bridge 复用 → 幂等握手 → createSession → 通知任务列表 → 订阅。
+  /// 模型与级别作为第一条 sendText 的一体参数发送。
   Future<void> _ensureSessionReady({required String taskTitle}) async {
     if (_taskId != null) return;
     _creating = true;
@@ -2897,20 +3491,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
       projectId: project?['projectId'] as String?,
     );
     appLog.i('[Chat] 会话已创建(V4): $_taskId');
-    // 热切换模型
-    final desiredModel = _preferredModelReader();
-    if (desiredModel != null) {
-      try {
-        await _relay.setSessionModel(
-          workspacePath: _ref.workspacePath,
-          workspaceIdentity: _ref.workspaceIdentity,
-          sessionId: _taskId!,
-          model: desiredModel,
-        );
-      } catch (e) {
-        appLog.w('[Chat] 新会话热切换模型失败 ($desiredModel): $e');
-      }
-    }
     _onSessionCreated?.call(
       Task(
         id: _taskId!,
@@ -2943,10 +3523,19 @@ class ChatNotifier extends StateNotifier<ChatState> {
   Future<(bool sent, List<String?> refs)> sendMessageWithAttachments(
     String content,
     List<PendingAttachment> attachments,
+  ) => _serializeTurn(() => _sendAttachments(content, attachments));
+
+  Future<(bool sent, List<String?> refs)> _sendAttachments(
+    String content,
+    List<PendingAttachment> attachments,
   ) async {
-    if (_creating || attachments.isEmpty) return (false, <String?>[]);
+    if (_creating || attachments.isEmpty || !_canSendConfiguredTurn())
+      return (false, <String?>[]);
+    final payload = await _sendTextPayload(content);
+    if (_disposedNotifier) return (false, <String?>[]);
     final queued = state.isResponding && _taskId != null;
     if (!queued) {
+      _protectNewTurn();
       _pendingUserText = content;
       _pendingUserTextAt = DateTime.now();
       _pendingUserAttachments = [
@@ -2987,29 +3576,32 @@ class ChatNotifier extends StateNotifier<ChatState> {
           bytes: a.bytes,
         );
       }
-      await _relay.sendConversationCommandV4(
-        workspacePath: _ref.workspacePath,
-        workspaceIdentity: _ref.workspaceIdentity,
-        commandType: 'sendText',
-        sessionId: _taskId,
-        payload: {
-          ..._sendTextPayload(content),
-          'attachments': [
-            // 服务端 strict schema: 严格四字段, 一个不多
-            for (var i = 0; i < attachments.length; i++)
-              {
-                'ref': refs[i]!,
-                'fileName': attachments[i].fileName,
-                'mime': attachments[i].mime,
-                'bytes': attachments[i].bytes.length,
-              },
-          ],
-        },
+      _requireAck(
+        await _relay.sendConversationCommandV4(
+          workspacePath: _ref.workspacePath,
+          workspaceIdentity: _ref.workspaceIdentity,
+          commandType: 'sendText',
+          sessionId: _taskId,
+          payload: {
+            ...payload,
+            'attachments': [
+              // 服务端 strict schema: 严格四字段, 一个不多
+              for (var i = 0; i < attachments.length; i++)
+                {
+                  'ref': refs[i]!,
+                  'fileName': attachments[i].fileName,
+                  'mime': attachments[i].mime,
+                  'bytes': attachments[i].bytes.length,
+                },
+            ],
+          },
+        ),
       );
       return (true, refs);
     } catch (e) {
       appLog.w('[Chat] 附件发送失败: $e');
-      if (!queued) {
+      if (!queued && !_disposedNotifier) {
+        _protectAfterStop = null;
         // 未发出 → 撤乐观回显, chips 留在 composer 供重试/移除
         _pendingUserText = null;
         _pendingUserTextAt = null;
@@ -3045,6 +3637,45 @@ class ChatNotifier extends StateNotifier<ChatState> {
     } catch (e) {
       appLog.w('[Chat] 附件读回失败 ($ref): $e');
       return null;
+    }
+  }
+
+  Future<BackgroundBashOutput> loadBackgroundBashOutput(String workId) async {
+    final session = _taskId;
+    final epoch = _v4LogEpoch;
+    final host = session == null ? null : _taskHostIdReader?.call(session);
+    if (_disposedNotifier ||
+        session == null ||
+        epoch == null ||
+        epoch.isEmpty ||
+        host == null ||
+        host.isEmpty ||
+        workId.isEmpty ||
+        !(state.backgroundWorks.any(
+              (w) => w.kind == 'bash' && w.workId == workId,
+            ) ||
+            state.recentActivityResults.any(
+              (w) => w.kind == 'bash' && w.target == workId,
+            ))) {
+      return BackgroundBashOutput.unavailable;
+    }
+    try {
+      final result = await _relay.backgroundBashOutputV4(
+        workspacePath: _ref.workspacePath,
+        workspaceIdentity: _ref.workspaceIdentity,
+        sessionId: session,
+        hostId: host,
+        workId: workId,
+      );
+      if (_disposedNotifier ||
+          _taskId != session ||
+          _v4LogEpoch != epoch ||
+          _taskHostIdReader?.call(session) != host) {
+        return BackgroundBashOutput.unavailable;
+      }
+      return result;
+    } catch (_) {
+      return BackgroundBashOutput.unavailable;
     }
   }
 
@@ -3198,22 +3829,24 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 
   /// 手动结束当前 AI 回复
-  Future<void> stopResponding() async {
-    // 乐观更新
-    state = state.copyWith(isResponding: false);
-    if (_taskId != null) {
-      try {
-        await _relay.sendConversationCommandV4(
-          workspacePath: _ref.workspacePath,
-          workspaceIdentity: _ref.workspaceIdentity,
-          commandType: 'stop',
-          sessionId: _taskId,
-        );
-      } catch (e) {
-        appLog.w('[Chat] stop 失败: $e');
-      }
+  Future<void> stopResponding() => _serializeTurn(() async {
+    if (_disposedNotifier || _taskId == null) return;
+    _respondingFallTimer?.cancel();
+    _respondingFallTimer = null;
+    try {
+      final target = _latestTurnId;
+      _requireAck(await _sendV4Command('stop'));
+      if (_disposedNotifier) return;
+      _stoppedTurn = target;
+      _protectAfterStop = null;
+      _stopFailed = false;
+      state = state.copyWith(isResponding: false);
+      _rebuildMessagesFromRows();
+    } catch (_) {
+      _stopFailed = true;
+      if (!_disposedNotifier) state = state.copyWith(error: '桌面端未确认停止，请重试');
     }
-  }
+  });
 
   /// 回退最后一轮对话 (成功返回 true)
   Future<bool> rewindLastTurn() async {
@@ -3324,12 +3957,73 @@ class ChatNotifier extends StateNotifier<ChatState> {
   @override
   void dispose() {
     _disposedNotifier = true;
+    _activityExpiry?.cancel();
     // 挂起的合并重建取消 (内存缓存已在每次重建即时写入, 无需落盘兜底)
     _rebuildDebounce?.cancel();
     _respondingFallTimer?.cancel();
     _frameSub?.cancel();
     _rpcReadySub?.cancel();
     super.dispose();
+  }
+
+  WorkflowReportAccess? openWorkflowReports(String runId) {
+    final sessionId = _taskId;
+    final epoch = _v4LogEpoch;
+    final hostId = sessionId == null
+        ? null
+        : _taskHostIdReader?.call(sessionId);
+    final run = workflowRunsFor(state)[runId];
+    if (_disposedNotifier ||
+        sessionId == null ||
+        epoch == null ||
+        hostId == null ||
+        run == null ||
+        run.isActive) {
+      return null;
+    }
+
+    WorkspaceSearchSelection? confirmedRoute() {
+      if (_disposedNotifier ||
+          _taskId != sessionId ||
+          _v4LogEpoch != epoch ||
+          _taskHostIdReader?.call(sessionId) != hostId) {
+        return null;
+      }
+      return _relay.currentWorkflowReportRoute(
+        workspacePath: _ref.workspacePath,
+        workspaceIdentity: _ref.workspaceIdentity,
+        sessionId: sessionId,
+        hostId: hostId,
+      );
+    }
+
+    final route = confirmedRoute();
+    if (route == null) return null;
+    return WorkflowReportAccess(
+      sessionId: sessionId,
+      runId: runId,
+      route: route,
+      confirmedRoute: confirmedRoute,
+      connectionChanges: Stream<void>.multi((controller) {
+        var current = confirmedRoute() == route;
+        void changed() {
+          final next = confirmedRoute() == route;
+          if (current == next) return;
+          current = next;
+          controller.add(null);
+        }
+
+        final dispose = addListener((_) => changed(), fireImmediately: false);
+        final connection = _relay.onRpcReadyChange.listen((_) => changed());
+        controller.onCancel = () async {
+          dispose();
+          await connection.cancel();
+        };
+        changed();
+      }, isBroadcast: true),
+      call: (channel, method, args) =>
+          _relay.workflowReportCall(route, sessionId, channel, method, args),
+    );
   }
 
   /// Read-only transcript; retain input and stable row IDs for pagination.

@@ -1,3 +1,5 @@
+import '../widgets/work_hint_words.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -15,6 +17,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/logging/app_logger.dart';
+import '../../../core/relay/background_bash_output.dart';
 import '../../../core/relay/relay_events.dart';
 import '../../../core/relay/relay_protocol.dart';
 import '../../../core/relay/workflow_runs.dart';
@@ -52,6 +55,7 @@ import '../widgets/workflow_directory.dart';
 import '../widgets/workflow_actor_session.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/history_drawer.dart';
+import 'file_changes_screen.dart';
 import '../../../shared/widgets/reveal_drawer.dart';
 import '../../git/screens/git_screen.dart';
 import '../../files/screens/file_tree_screen.dart';
@@ -194,6 +198,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           key: _revealKey,
           backdropColor: drawerBg,
           openSwipeEdgeWidth: isIos ? AppSpacing.xl : null,
+          excludePageFocusWhenOpen: isIos,
           drawer: HistoryDrawer(
             backgroundColor: drawerBg,
             workspacePath: widget.workspaceKey,
@@ -569,7 +574,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
             selectedValues = const {},
             customAnswers = const {},
           }) {
-            ref
+            return ref
                 .read(chatProvider(widget.chatRef).notifier)
                 .answerQuestion(
                   decline: decline,
@@ -599,15 +604,19 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   void _sendMessage() {
     if (_isUploadingAttachments) return; // 上传中禁发 (composer 已禁用)
     final text = _messageController.text.trim();
-    if (text.isEmpty && _pendingAttachments.isEmpty) return;
+    final questionId = Theme.of(context).platform == TargetPlatform.iOS
+        ? widget.state.pendingQuestion?.callId
+        : null;
+    if (text.isEmpty && (_pendingAttachments.isEmpty || questionId != null))
+      return;
     // 任务运行中不禁发 — followupMode=queue, 服务端会排队 (队列条可管理)
 
     // 不 await, 让 UI 立即响应; 错误由 chatProvider 状态反映
     if (_pendingAttachments.isEmpty) {
-      // 无附件: 走原路径, payload 与现状完全一致
-      ref.read(chatProvider(widget.chatRef).notifier).sendMessage(text);
+      final submitted = _messageController.text;
       _messageController.clear();
       _scrollToBottom();
+      unawaited(_sendTextRetainingDraft(text, submitted, questionId));
       return;
     }
     // 带附件: composer 立即清空并禁用, chips 进度态; 上传中乐观回显
@@ -618,7 +627,25 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       _messageController.clear();
     });
     _scrollToBottom();
-    unawaited(_sendWithAttachments(text, attachments));
+    unawaited(_sendWithAttachments(text, attachments, questionId));
+  }
+
+  Future<void> _sendTextRetainingDraft(
+    String text,
+    String draft,
+    String? questionId,
+  ) async {
+    final conversation = widget.chatRef;
+    final notifier = ref.read(chatProvider(conversation).notifier);
+    final sent = questionId == null
+        ? await notifier.sendMessage(text)
+        : await notifier.sendMessageSkippingQuestion(text, questionId);
+    if (!sent &&
+        mounted &&
+        conversation == widget.chatRef &&
+        _messageController.text.isEmpty) {
+      _messageController.text = draft;
+    }
   }
 
   /// 逐张上传后一条 sendText 发出; 失败 → SnackBar + chips 保留
@@ -626,13 +653,19 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   Future<void> _sendWithAttachments(
     String text,
     List<PendingAttachment> attachments,
+    String? questionId,
   ) async {
     var sent = false;
     var refs = const <String?>[];
     try {
-      (sent, refs) = await ref
-          .read(chatProvider(widget.chatRef).notifier)
-          .sendMessageWithAttachments(text, attachments);
+      final notifier = ref.read(chatProvider(widget.chatRef).notifier);
+      (sent, refs) = questionId == null
+          ? await notifier.sendMessageWithAttachments(text, attachments)
+          : await notifier.sendAttachmentsSkippingQuestion(
+              text,
+              attachments,
+              questionId,
+            );
     } catch (e) {
       // notifier 已销毁等极端场景 (上传中途离开会话页): 静默, 不再回填
       appLog.w('[Chat] 附件发送流程异常: $e');
@@ -654,9 +687,10 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       }
     });
     if (!sent) {
+      if (_messageController.text.isEmpty) _messageController.text = text;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('图片上传失败'),
+          content: Text('附件未发出，可重试'),
           duration: Duration(seconds: 2),
           behavior: SnackBarBehavior.floating,
         ),
@@ -696,6 +730,8 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     ThemeData theme,
     int lastUserIndex,
     bool autoExpandExecution,
+    bool playfulWorkHints,
+    Set<WorkHintStyle> workHintStyles,
   ) {
     final msg = state.messages[index];
     // 压缩标记: 居中药丸, 不走消息气泡
@@ -718,6 +754,13 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         )
         .firstOrNull;
 
+    final forkTarget = msg.forkTarget;
+    final canFork =
+        theme.platform == TargetPlatform.iOS &&
+        state.canForkAssistant &&
+        msg.role == 'assistant' &&
+        !msg.isStreaming &&
+        forkTarget != null;
     Widget build() => Column(
       key: ValueKey('msg_${msg.id}'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -726,6 +769,18 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         MessageBubble(
           message: msg,
           autoExpandExecution: autoExpandExecution && msg.isStreaming,
+          workHintStyles: workHintStyles,
+          playfulWorkHints:
+              playfulWorkHints &&
+              msg.id != 'thinking_placeholder' &&
+              msg.isStreaming &&
+              state.isResponding &&
+              state.pendingPermissions.isEmpty &&
+              state.pendingQuestion == null &&
+              state.pendingPlan == null,
+          livePlan: msg.isStreaming && state.isResponding
+              ? state.plan
+              : const [],
           theme: theme,
           isLastUserMessage: isLastUserMessage,
           isResponding: state.isResponding,
@@ -760,6 +815,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                     .read(chatProvider(widget.chatRef).notifier)
                     .editLastUserMessage(text)
               : null,
+          onFork: canFork ? () => unawaited(_forkReply(forkTarget)) : null,
           onRewind: () =>
               ref.read(chatProvider(widget.chatRef).notifier).rewindLastTurn(),
           // ★ 工作区路径 (markdown 文件链接 / 变更文件条目 → 预览页)
@@ -782,14 +838,17 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         msg.role == 'assistant' &&
         (msg.activities.any(isPlanTool) ||
             msg.parts.any((p) => p is ToolPart && isPlanTool(p.activity)));
-    final sig = _msgSig(
-      msg,
-      showDate: showDateSeparator,
-      isLastUser: isLastUserMessage,
-      isResponding: isLastUserMessage && state.isResponding,
-      permId: hasPlanContent ? planPermission?.id ?? '' : '',
-      vpW: MediaQuery.sizeOf(context).width,
-    );
+    final forkSignature = canFork ? forkTarget.toString() : '';
+    final sig =
+        _msgSig(
+          msg,
+          showDate: showDateSeparator,
+          isLastUser: isLastUserMessage,
+          isResponding: isLastUserMessage && state.isResponding,
+          permId: hasPlanContent ? planPermission?.id ?? '' : '',
+          vpW: MediaQuery.sizeOf(context).width,
+        ) +
+        forkSignature;
     if (_itemSigCache[msg.id] == sig && _itemWidgetCache.containsKey(msg.id)) {
       return _itemWidgetCache[msg.id]!;
     }
@@ -806,6 +865,80 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     return w;
   }
 
+  bool _forkReplyBusy = false;
+
+  Future<void> _forkReply(({int rowId, String entityId}) target) async {
+    if (!mounted || _forkReplyBusy) return;
+    final source = widget.chatRef;
+    void notice(String message) {
+      if (mounted && widget.chatRef == source) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+
+    if (_messageController.text.trim().isNotEmpty ||
+        _pendingAttachments.isNotEmpty) {
+      notice('请先保存当前输入框草稿，再分叉会话。');
+      return;
+    }
+    if (ref.read(relayConnectionStateProvider).valueOrNull !=
+        RelayConnectionState.ready) {
+      notice('桌面端未连接，暂时无法分叉。');
+      return;
+    }
+    _forkReplyBusy = true;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('从此处分叉会话？'),
+          content: const Text('新会话保留截至这条回复的对话，两边共用当前目录的文件。不会改动原会话或自动发送消息。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('分叉'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || widget.chatRef != source) return;
+      if (ref.read(relayConnectionStateProvider).valueOrNull !=
+          RelayConnectionState.ready) {
+        notice('桌面端未连接，暂时无法分叉。');
+        return;
+      }
+      final destination = await ref
+          .read(chatProvider(source).notifier)
+          .forkAssistant(target);
+      if (!mounted || widget.chatRef != source) return;
+      if (ModalRoute.of(context)?.isCurrent != true ||
+          _messageController.text.trim().isNotEmpty ||
+          _pendingAttachments.isNotEmpty) {
+        notice('分叉已创建，可从会话列表打开。');
+        return;
+      }
+      context.replace(
+        Uri(
+          path: AppRoutes.chat,
+          queryParameters: {
+            'workspace': widget.workspacePath,
+            'task': destination,
+          },
+        ).toString(),
+      );
+    } catch (_) {
+      notice('未能确认分叉结果。请先查看会话列表，再决定是否重试。');
+    } finally {
+      _forkReplyBusy = false;
+    }
+  }
+
   /// 消息项缓存的轻量签名: 覆盖所有影响渲染的字段。
   /// 文本用 length 代替全文比较 — 只变内容不变长度的情况仅存在于流式
   /// 追加过程中, 而流式消息不入缓存, 因此安全。
@@ -820,7 +953,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     final b = StringBuffer(
       '${m.role}|${m.content.length}|'
       '${m.thought?.length ?? -1}|${m.model ?? ''}|'
-      '${m.isStreaming ? 1 : 0}${m.interrupted ? 'i' : ''}|'
+      '${m.isStreaming ? 1 : 0}${m.interrupted ? 'i' : ''}${m.failed ? 'f' : ''}|'
       '${m.workedMs ?? -1}|${m.turnStartedAt?.millisecondsSinceEpoch ?? -1}|'
       '${m.createdAt.millisecondsSinceEpoch}|'
       '${m.fileChanges?.files ?? -1},${m.fileChanges?.additions ?? -1},'
@@ -858,8 +991,11 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   Widget build(BuildContext context) {
     final dismissComposerKeyboard = widget.iosKeyboardVisible;
     final autoExpandExecution = ref.watch(autoExpandExecutionProvider);
+    final workHintStyles = ref.watch(workHintStylesProvider);
     final theme = Theme.of(context);
     final state = widget.state;
+    final ios = theme.platform == TargetPlatform.iOS;
+    final inlineQuestion = ios ? state.pendingQuestion : null;
 
     // ★ topInset = 胶囊栏底边 (状态栏 + 64)。注意 build 的 context 在
     // Scaffold 之上, 这里的 MediaQuery.padding.top 只有状态栏; 而 body
@@ -874,6 +1010,9 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     // 占位时列表区已被顶到横幅之下, 浮动面板只需小间距; 无横幅时
     // 列表区从屏幕顶起 (内容穿过胶囊栏), 面板要自己避开胶囊栏。
     final connState = ref.watch(relayConnectionStateProvider).valueOrNull;
+    final playfulWorkHints =
+        ref.watch(playfulWorkHintsProvider) &&
+        connState == RelayConnectionState.ready;
     final topBannerShown =
         (connState != null && connState != RelayConnectionState.ready) ||
         state.error != null ||
@@ -907,7 +1046,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       }
       _lastPendingPermCount = n;
       // AI 提问: null→非空自动弹答题弹窗; 变 null 且弹窗开着 → 关闭
-      final hasQ = state.pendingQuestion != null;
+      final hasQ = !ios && state.pendingQuestion != null;
       if (hasQ && !_hadPendingQuestion) {
         _openQuestionSheet(Theme.of(context));
       } else if (!hasQ && _questionSheetOpen) {
@@ -1174,6 +1313,8 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                   padding: EdgeInsets.only(top: topInset + 6),
                   child: PlanApprovalCard(
                     planText: state.pendingPlan!,
+                    composerFocus: _inputFocusNode,
+                    keyboardVisible: dismissComposerKeyboard,
                     theme: theme,
                     onApprove: () {
                       ref
@@ -1192,9 +1333,11 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                 child: Stack(
                   children: [
                     // 底层: 骨架屏 / 空状态 / 消息列表
-                    state.isLoadingHistory && state.messages.isEmpty
+                    state.isLoadingHistory &&
+                            state.messages.isEmpty &&
+                            inlineQuestion == null
                         ? _ChatSkeleton(theme: theme, topInset: topInset)
-                        : state.messages.isEmpty
+                        : state.messages.isEmpty && inlineQuestion == null
                         ? ChatKeyboardDismissRegion(
                             keyboardVisible: dismissComposerKeyboard,
                             composerFocus: _inputFocusNode,
@@ -1260,6 +1403,48 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                             height: AppSpacing.sm,
                                           ),
                                         ),
+                                        SliverToBoxAdapter(
+                                          child: inlineQuestion == null
+                                              ? null
+                                              : Padding(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 12,
+                                                      ),
+                                                  child: QuestionForm(
+                                                    key: ValueKey(
+                                                      inlineQuestion.callId,
+                                                    ),
+                                                    question: inlineQuestion,
+                                                    theme: theme,
+                                                    inline: true,
+                                                    keyboardVisible:
+                                                        dismissComposerKeyboard,
+                                                    onAnswer:
+                                                        ({
+                                                          decline = false,
+                                                          selectedValues =
+                                                              const {},
+                                                          customAnswers =
+                                                              const {},
+                                                        }) => ref
+                                                            .read(
+                                                              chatProvider(
+                                                                widget.chatRef,
+                                                              ).notifier,
+                                                            )
+                                                            .answerInlineQuestion(
+                                                              inlineQuestion
+                                                                  .callId,
+                                                              decline: decline,
+                                                              selectedValues:
+                                                                  selectedValues,
+                                                              customAnswers:
+                                                                  customAnswers,
+                                                            ),
+                                                  ),
+                                                ),
+                                        ),
                                         // live 块: index 0 = 边界消息 (块顶, 紧邻锚点),
                                         // 递增到最新消息, 审批卡在块尾 (视觉最底)
                                         SliverPadding(
@@ -1284,6 +1469,8 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                                       theme,
                                                       lastUserIndex,
                                                       autoExpandExecution,
+                                                      playfulWorkHints,
+                                                      workHintStyles,
                                                     ),
                                                   );
                                                 }
@@ -1350,6 +1537,8 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                                                         theme,
                                                         lastUserIndex,
                                                         autoExpandExecution,
+                                                        playfulWorkHints,
+                                                        workHintStyles,
                                                       ),
                                                     );
                                                   },
@@ -1392,8 +1581,45 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                   onTap: _scrollToBottom,
                 ),
               // AI 提问提示条: 挂起时常驻输入栏上方, 点击弹出答题弹窗
-              if (state.pendingQuestion != null)
+              if (inlineQuestion != null && !_isAtBottom)
+                QuestionPendingBar(onTap: _scrollToBottom)
+              else if (!ios && state.pendingQuestion != null)
                 QuestionPendingBar(onTap: () => _openQuestionSheet(theme)),
+              if (state.remoteExecutionError case final notice?)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.errorContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: 18,
+                              color: theme.colorScheme.onErrorContainer,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                notice,
+                                style: TextStyle(
+                                  color: theme.colorScheme.onErrorContainer,
+                                  fontSize: AppTextSizes.bodySm,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               _buildComposerStatus(context, state),
               _buildInputArea(theme),
             ],
@@ -1528,6 +1754,126 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
     ),
   );
 
+  Widget _workspaceToolsPage() => ChatToolPage(
+    title: '工作区工具',
+    child: Consumer(
+      builder: (context, ref, _) {
+        final git = ref.watch(gitAvailabilityProvider(widget.workspacePath));
+        return ListView(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('文件树与搜索'),
+              subtitle: const Text('搜索已加载的文件和目录'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => ChatToolPanel.push<void>(
+                context,
+                (pageContext) => _fileTreeScreen(
+                  closePanel: ChatToolPanel.of(pageContext)?.close,
+                ),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.rule_outlined),
+              title: const Text('会话改动审查'),
+              subtitle: const Text('按当前会话已加载的对话轮次查看，不合并成一份 diff'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: widget.chatRef.taskId == null
+                  ? null
+                  : () => ChatToolPanel.push<void>(
+                      context,
+                      (_) => _turnReviewPage(),
+                    ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.difference_outlined),
+              title: const Text('Git 变更'),
+              subtitle: Text(
+                git.valueOrNull == false
+                    ? '当前工作区没有可用的 Git'
+                    : '查看工作区仓库现状，不限于当前会话',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: git.valueOrNull == false
+                  ? null
+                  : () async {
+                      final gitRef = _composerGitRef;
+                      await ChatToolPanel.push<void>(
+                        context,
+                        (_) => GitScreen(gitRef: gitRef),
+                      );
+                      if (mounted)
+                        ref.invalidate(composerGitStatsProvider(gitRef));
+                    },
+            ),
+            if (widget.chatRef.taskId != null)
+              ListTile(
+                leading: const Icon(Icons.hub_outlined),
+                title: const Text('工作流与历史'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => ChatToolPanel.push<void>(
+                  context,
+                  (_) => _workflowToolPage(),
+                ),
+              ),
+          ],
+        );
+      },
+    ),
+  );
+
+  Widget _turnReviewPage() => ChatToolPage(
+    title: '会话改动审查',
+    child: Consumer(
+      builder: (context, ref, _) {
+        final chat = widget.chatRef;
+        final turns = ref
+            .watch(chatProvider(chat))
+            .messages
+            .where(
+              (msg) =>
+                  msg.role == 'assistant' &&
+                  !msg.isStreaming &&
+                  msg.fileChangesTarget != null &&
+                  (msg.fileChanges?.files ?? 0) > 0,
+            )
+            .toList(growable: false);
+        return ListView(
+          children: [
+            const ListTile(
+              subtitle: Text('仅列出当前已加载、带变更记录的轮次。查看更早记录前，请先在聊天中加载历史。'),
+            ),
+            if (turns.isEmpty) const ListTile(title: Text('暂无可审查的轮次')),
+            for (final (i, turn) in turns.reversed.indexed)
+              ListTile(
+                leading: const Icon(Icons.description_outlined),
+                title: Text(i == 0 ? '最近有改动的一轮' : '更早一轮 · ${i + 1}'),
+                subtitle: Text(
+                  '${turn.fileChanges!.files} 个文件 · +${turn.fileChanges!.additions} −${turn.fileChanges!.deletions}',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => ChatToolPanel.push<void>(
+                  context,
+                  (_) => FileChangesScreen(
+                    scrapedFiles: const [],
+                    fileChanges: turn.fileChanges,
+                    workspacePath: chat.workspacePath,
+                    target: turn.fileChangesTarget,
+                    loader: (row, entity) => ref
+                        .read(chatProvider(chat).notifier)
+                        .fetchFileChanges(
+                          targetRowId: row,
+                          targetEntityId: entity,
+                        ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    ),
+  );
+
   void _openChatTools() {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(
@@ -1535,11 +1881,24 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
         context,
         onNewChat: _newChat,
         destinations: [
+          (
+            icon: Icons.build_outlined,
+            title: '工作区工具',
+            page: (_) => _workspaceToolsPage(),
+          ),
           if (widget.chatRef.taskId != null)
             (
               icon: Icons.hub_outlined,
               title: '工作流与历史',
               page: (_) => _workflowToolPage(),
+            ),
+          if (widget.chatRef.taskId != null &&
+              Theme.of(context).platform == TargetPlatform.iOS)
+            (
+              icon: Icons.history,
+              title: '活动历史',
+              page: (_) =>
+                  ChatToolPage(title: '活动历史', child: _activityPanelBody()),
             ),
           (
             icon: Icons.monitor_heart_outlined,
@@ -1743,123 +2102,276 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       ChatToolPanel.show(
         context,
         destinations: const [],
-        rootPage: (_) => ChatToolPage(
-          title: '活跃任务',
-          child: Consumer(
-            builder: (context, ref, _) {
-              final provider = chatProvider(widget.chatRef);
-              final work = _activeWork(ref.watch(provider));
-              return SafeArea(
-                top: false,
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 20),
-                  children: [
-                    if (work.workflows.isEmpty &&
-                        work.agents.isEmpty &&
-                        work.terminals.isEmpty)
-                      const ListTile(title: Text('没有正在运行的任务')),
-                    if (work.workflows.isNotEmpty) ...[
-                      const ListTile(dense: true, title: Text('工作流')),
-                      for (final run in work.workflows)
-                        ListTile(
-                          leading: const Icon(Icons.hub_outlined),
-                          title: Text(run.label),
-                          subtitle: Text(
-                            run.currentPhase.isEmpty
-                                ? run.statusLabel
-                                : run.currentPhase,
-                          ),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: () => ChatToolPanel.push<void>(
-                            context,
-                            (_) => WorkflowRunDetail(
-                              chat: widget.chatRef,
-                              initial: run,
-                            ),
-                          ),
+        rootPage: (_) => ChatToolPage(title: '活动', child: _activityPanelBody()),
+      ),
+    );
+  }
+
+  Widget _activityPanelBody() => Consumer(
+    builder: (context, ref, _) {
+      final provider = chatProvider(widget.chatRef);
+      final state = ref.watch(provider);
+      final work = _activeWork(state);
+      final runs = workflowRunsFor(state);
+      final owned = {
+        for (final run in runs.values)
+          for (final actor in run.actors) actor['sessionId'],
+      };
+      final finished = state.recentActivityResults.reversed.where(
+        (item) => item.kind != 'agent' || !owned.contains(item.target),
+      );
+      final historicalAgents = <String, SubagentPart>{
+        for (final msg in state.messages)
+          for (final part in msg.parts.whereType<SubagentPart>())
+            if (part.childSessionId != null &&
+                !owned.contains(part.childSessionId) &&
+                agentActivityOutcome(part.status) != null)
+              part.childSessionId!: part,
+      };
+      String label(ActivityOutcome outcome) => switch (outcome) {
+        ActivityOutcome.completed => '完成',
+        ActivityOutcome.failed => '失败',
+        ActivityOutcome.stopped => '停止',
+      };
+      return SafeArea(
+        top: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 20),
+          children: [
+            if (finished.isNotEmpty) ...[
+              ListTile(
+                dense: true,
+                title: const Text('最近结束'),
+                trailing: TextButton(
+                  onPressed: () =>
+                      ref.read(provider.notifier).clearActivityResults(),
+                  child: const Text('收起摘要'),
+                ),
+              ),
+              for (final item in finished)
+                ListTile(
+                  leading: Icon(switch (item.outcome) {
+                    ActivityOutcome.completed => Icons.check_circle_outline,
+                    ActivityOutcome.failed => Icons.error_outline,
+                    ActivityOutcome.stopped => Icons.stop_circle_outlined,
+                  }),
+                  title: Text(item.title),
+                  subtitle: Text(
+                    [
+                      label(item.outcome),
+                      if (item.summary.isNotEmpty) item.summary,
+                    ].join(' · '),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: switch (item.kind) {
+                    'workflow' when runs[item.target] != null =>
+                      () => ChatToolPanel.push<void>(
+                        context,
+                        (_) => WorkflowRunDetail(
+                          chat: widget.chatRef,
+                          initial: runs[item.target]!,
                         ),
-                    ],
-                    if (work.agents.isNotEmpty) ...[
-                      const ListTile(dense: true, title: Text('独立子智能体')),
-                      for (final agent in work.agents)
-                        ListTile(
-                          leading: const Icon(Icons.account_tree_outlined),
-                          title: Text(
-                            agent.subagentType.isEmpty
+                      ),
+                    'agent' when item.target != null =>
+                      () =>
+                          _openFinishedAgent(context, item.target!, item.title),
+                    'bash'
+                        when item.target != null && item.target!.isNotEmpty =>
+                      () => _openBackgroundOutput(
+                        context,
+                        item.target!,
+                        item.title,
+                      ),
+                    _ => null,
+                  },
+                ),
+            ],
+            if (work.workflows.isEmpty &&
+                work.agents.isEmpty &&
+                work.terminals.isEmpty)
+              const ListTile(title: Text('没有正在运行的任务')),
+            if (work.workflows.isNotEmpty) ...[
+              const ListTile(dense: true, title: Text('工作流')),
+              for (final run in work.workflows)
+                ListTile(
+                  leading: const Icon(Icons.hub_outlined),
+                  title: Text(run.label),
+                  subtitle: Text(
+                    run.currentPhase.isEmpty
+                        ? run.statusLabel
+                        : run.currentPhase,
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => ChatToolPanel.push<void>(
+                    context,
+                    (_) =>
+                        WorkflowRunDetail(chat: widget.chatRef, initial: run),
+                  ),
+                ),
+            ],
+            if (work.agents.isNotEmpty) ...[
+              const ListTile(dense: true, title: Text('独立子智能体')),
+              for (final agent in work.agents)
+                ListTile(
+                  leading: const Icon(Icons.account_tree_outlined),
+                  title: Text(
+                    agent.subagentType.isEmpty ? '子智能体' : agent.subagentType,
+                  ),
+                  subtitle: Text(
+                    agent.summaryText.isEmpty
+                        ? (agent.status == 'blocked' ? '等待中' : '运行中')
+                        : agent.summaryText,
+                  ),
+                  trailing: agent.childSessionId == null
+                      ? null
+                      : const Icon(Icons.chevron_right),
+                  onTap: agent.childSessionId == null
+                      ? null
+                      : () => ChatToolPanel.push<void>(
+                          context,
+                          (_) => WorkflowActorSession(
+                            chat: widget.chatRef,
+                            sessionId: agent.childSessionId!,
+                            name: agent.subagentType.isEmpty
                                 ? '子智能体'
                                 : agent.subagentType,
-                          ),
-                          subtitle: Text(
-                            agent.summaryText.isEmpty
-                                ? (agent.status == 'blocked' ? '等待中' : '运行中')
-                                : agent.summaryText,
-                          ),
-                          trailing: agent.childSessionId == null
-                              ? null
-                              : const Icon(Icons.chevron_right),
-                          onTap: agent.childSessionId == null
-                              ? null
-                              : () => ChatToolPanel.push<void>(
-                                  context,
-                                  (_) => WorkflowActorSession(
-                                    chat: widget.chatRef,
-                                    sessionId: agent.childSessionId!,
-                                    name: agent.subagentType.isEmpty
-                                        ? '子智能体'
-                                        : agent.subagentType,
-                                    phase: '',
-                                    live: true,
-                                  ),
-                                ),
-                        ),
-                    ],
-                    if (work.terminals.isNotEmpty) ...[
-                      const ListTile(dense: true, title: Text('后台终端')),
-                      for (final terminal in work.terminals)
-                        ListTile(
-                          leading: const Icon(Icons.terminal_outlined),
-                          title: Text(
-                            terminal.title.isEmpty
-                                ? terminal.workId
-                                : terminal.title,
-                          ),
-                          trailing: TextButton(
-                            onPressed: () async {
-                              final stop = await showDialog<bool>(
-                                context: context,
-                                useRootNavigator: false,
-                                builder: (dialogContext) => AlertDialog(
-                                  title: const Text('停止后台终端？'),
-                                  actions: [
-                                    TextButton(
-                                      onPressed: () =>
-                                          Navigator.pop(dialogContext, false),
-                                      child: const Text('继续运行'),
-                                    ),
-                                    TextButton(
-                                      onPressed: () =>
-                                          Navigator.pop(dialogContext, true),
-                                      child: const Text('停止终端'),
-                                    ),
-                                  ],
-                                ),
-                              );
-                              if (stop == true && context.mounted) {
-                                ref
-                                    .read(provider.notifier)
-                                    .cancelBackgroundWork(terminal.workId);
-                              }
-                            },
-                            child: const Text('停止'),
+                            phase: '',
+                            live: true,
                           ),
                         ),
-                    ],
-                  ],
                 ),
-              );
-            },
-          ),
+            ],
+            if (widget.chatRef.taskId != null) ...[
+              ListTile(
+                leading: const Icon(Icons.hub_outlined),
+                title: const Text('工作流目录'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => ChatToolPanel.push<void>(
+                  context,
+                  (_) => _workflowToolPage(),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.account_tree_outlined),
+                title: const Text('子智能体目录'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => ChatToolPanel.push<void>(
+                  context,
+                  (_) => ChatToolPage(
+                    title: '子智能体目录',
+                    child: ListView(
+                      children: [
+                        const ListTile(subtitle: Text('仅显示当前已加载记录中的独立子智能体。')),
+                        if (historicalAgents.isEmpty)
+                          const ListTile(title: Text('暂无已加载的结束记录')),
+                        for (final entry
+                            in historicalAgents.entries.toList().reversed)
+                          ListTile(
+                            title: Text(
+                              entry.value.subagentType.isEmpty
+                                  ? '子智能体'
+                                  : entry.value.subagentType,
+                            ),
+                            subtitle: Text(
+                              label(agentActivityOutcome(entry.value.status)!),
+                            ),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => _openFinishedAgent(
+                              context,
+                              entry.key,
+                              entry.value.subagentType,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            if (work.terminals.isNotEmpty) ...[
+              const ListTile(dense: true, title: Text('后台终端')),
+              for (final terminal in work.terminals)
+                ListTile(
+                  leading: const Icon(Icons.terminal_outlined),
+                  title: Text(
+                    terminal.title.isEmpty ? terminal.workId : terminal.title,
+                  ),
+                  subtitle: const Text('查看只读输出'),
+                  onTap: terminal.workId.isEmpty
+                      ? null
+                      : () => _openBackgroundOutput(
+                          context,
+                          terminal.workId,
+                          terminal.title,
+                        ),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      final stop = await showDialog<bool>(
+                        context: context,
+                        useRootNavigator: false,
+                        builder: (dialogContext) => AlertDialog(
+                          title: const Text('停止后台终端？'),
+                          actions: [
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, false),
+                              child: const Text('继续运行'),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, true),
+                              child: const Text('停止终端'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (stop == true && context.mounted) {
+                        ref
+                            .read(provider.notifier)
+                            .cancelBackgroundWork(terminal.workId);
+                      }
+                    },
+                    child: const Text('停止'),
+                  ),
+                ),
+            ],
+          ],
         ),
+      );
+    },
+  );
+
+  void _openBackgroundOutput(
+    BuildContext context,
+    String workId,
+    String title,
+  ) {
+    final conversation = widget.chatRef;
+    ChatToolPanel.push<void>(
+      context,
+      (_) => _BackgroundOutputPage(
+        title: title,
+        load: () => ref
+            .read(chatProvider(conversation).notifier)
+            .loadBackgroundBashOutput(workId),
+      ),
+    );
+  }
+
+  void _openFinishedAgent(
+    BuildContext context,
+    String sessionId,
+    String title,
+  ) {
+    ChatToolPanel.push<void>(
+      context,
+      (_) => WorkflowActorSession(
+        chat: widget.chatRef,
+        sessionId: sessionId,
+        name: title.isEmpty ? '子智能体' : title,
+        phase: '',
+        live: false,
       ),
     );
   }
@@ -1882,6 +2394,11 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
   Widget _buildComposerStatus(BuildContext context, ChatState state) {
     final work = _activeWork(state);
     final visible = ref.watch(composerShortcutsProvider);
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
+    final owned = {
+      for (final run in workflowRunsFor(state).values)
+        for (final actor in run.actors) actor['sessionId'],
+    };
     final canShowChanges =
         visible.contains(ComposerShortcut.files) &&
         ref.watch(gitAvailabilityProvider(widget.workspacePath)).valueOrNull ==
@@ -1902,25 +2419,43 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
       active: visible.contains(ComposerShortcut.active)
           ? work.workflows.length + work.agents.length + work.terminals.length
           : 0,
+      ended: isIos && visible.contains(ComposerShortcut.active)
+          ? state.recentActivityResults
+                .where(
+                  (item) =>
+                      item.kind != 'agent' || !owned.contains(item.target),
+                )
+                .length
+          : 0,
+      showActivityHistory:
+          isIos &&
+          widget.chatRef.taskId != null &&
+          visible.contains(ComposerShortcut.activityHistory),
       changes: canShowChanges
           ? ref.watch(composerGitStatsProvider(_composerGitRef)).valueOrNull
           : null,
       onChanges: canShowChanges ? _openGitTools : null,
-      onPlan: () => showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        showDragHandle: true,
-        builder: (_) => Consumer(
-          builder: (context, ref, child) => ComposerPlanSheet(
-            plan: ref.watch(chatProvider(widget.chatRef)).plan,
+      onPlan: () {
+        if (isIos) _inputFocusNode.unfocus();
+        showModalBottomSheet<void>(
+          context: context,
+          isScrollControlled: true,
+          showDragHandle: true,
+          builder: (_) => Consumer(
+            builder: (context, ref, child) => ComposerPlanSheet(
+              plan: ref.watch(chatProvider(widget.chatRef)).plan,
+            ),
           ),
-        ),
-      ),
+        );
+      },
       onAgents: () => _openActiveWork(context),
     );
   }
 
   Widget _buildInputArea(ThemeData theme) {
+    final inlineQuestion =
+        theme.platform == TargetPlatform.iOS &&
+        widget.state.pendingQuestion != null;
     final notifier = ref.read(chatProvider(widget.chatRef).notifier);
 
     return SafeArea(
@@ -2016,9 +2551,11 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                       maxLines: 6,
                       style: theme.textTheme.bodyLarge?.copyWith(height: 1.4),
                       decoration: InputDecoration(
-                        hintText: widget.state.messages.isEmpty
-                            ? '想让我做什么？'
-                            : '提出后续修改要求',
+                        hintText: inlineQuestion
+                            ? '直接发消息可跳过提问'
+                            : (widget.state.messages.isEmpty
+                                  ? '想让我做什么？'
+                                  : '提出后续修改要求'),
                         hintStyle: TextStyle(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -2044,7 +2581,9 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                     builder: (context, value, _) {
                       final hasText = value.text.trim().isNotEmpty;
                       final canSend =
-                          (hasText || _pendingAttachments.isNotEmpty) &&
+                          (hasText ||
+                              (!inlineQuestion &&
+                                  _pendingAttachments.isNotEmpty)) &&
                           !_isUploadingAttachments;
                       // 有文字或挂了附件 = 发送 (任务运行中发送会进入服务端队列);
                       // 无内容且任务运行中 = 暂停
@@ -2091,6 +2630,7 @@ class _ChatScaffoldState extends ConsumerState<_ChatScaffold> {
                     // 思考级别选择器 — 级别中文名 chip (上下文环已移至顶部 Header)
                     ThoughtLevelSelector(
                       level: widget.state.thoughtLevel,
+                      levels: widget.state.thoughtLevels,
                       onChanged: (l) => notifier.setThoughtLevel(l),
                     ),
                     const SizedBox(width: AppSpacing.xs),
@@ -3067,4 +3607,61 @@ class _ChatSkeletonState extends State<_ChatSkeleton>
       ),
     );
   }
+}
+
+class _BackgroundOutputPage extends StatefulWidget {
+  const _BackgroundOutputPage({required this.title, required this.load});
+  final String title;
+  final Future<BackgroundBashOutput> Function() load;
+
+  @override
+  State<_BackgroundOutputPage> createState() => _BackgroundOutputPageState();
+}
+
+class _BackgroundOutputPageState extends State<_BackgroundOutputPage> {
+  late Future<BackgroundBashOutput> _read = widget.load();
+
+  @override
+  Widget build(BuildContext context) => ChatToolPage(
+    title: '后台任务输出',
+    child: FutureBuilder<BackgroundBashOutput>(
+      future: _read,
+      builder: (context, snapshot) {
+        final pending = snapshot.connectionState != ConnectionState.done;
+        final result = snapshot.data ?? BackgroundBashOutput.failed;
+        return ListView(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          children: [
+            ListTile(
+              title: Text(widget.title.isEmpty ? '后台终端' : widget.title),
+              subtitle: const Text('只读 · 不发送命令'),
+              trailing: IconButton(
+                tooltip: '刷新输出',
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: pending
+                    ? null
+                    : () {
+                        final next = widget.load();
+                        setState(() {
+                          _read = next;
+                        });
+                      },
+              ),
+            ),
+            if (pending)
+              const LinearProgressIndicator()
+            else if (result.state == BashOutputState.ready) ...[
+              if (result.truncated) const Text('仅显示部分输出，内容已截断。'),
+              SelectableText(result.text.isEmpty ? '暂无输出' : result.text),
+            ] else
+              Text(switch (result.state) {
+                BashOutputState.unsupported => '当前桌面版本不支持远程查看输出。',
+                BashOutputState.unavailable => '当前连接无法读取该任务的输出，可在桌面端查看。',
+                _ => '读取未成功，可以刷新重试。',
+              }),
+          ],
+        );
+      },
+    ),
+  );
 }

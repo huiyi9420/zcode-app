@@ -20,6 +20,7 @@ import 'plan_card.dart';
 import 'thought_block.dart' show DataImage;
 import 'tool_activity.dart';
 import 'work_history.dart';
+import 'work_hint_words.dart';
 
 /// 消息气泡 (用户/AI/错误)
 class MessageBubble extends StatefulWidget {
@@ -37,6 +38,7 @@ class MessageBubble extends StatefulWidget {
 
   /// 撤销最后一轮回调
   final VoidCallback? onRewind;
+  final VoidCallback? onFork;
 
   /// ★ ExitPlanMode 权限 (传给 PlanCard 内嵌按钮, null=无待确认权限)
   final PendingPermission? planPermission;
@@ -74,6 +76,9 @@ class MessageBubble extends StatefulWidget {
 
   /// Local user opt-in for automatic expansion of an active turn.
   final bool autoExpandExecution;
+  final List<PlanItem> livePlan;
+  final bool playfulWorkHints;
+  final Set<WorkHintStyle> workHintStyles;
 
   const MessageBubble({
     required this.message,
@@ -81,8 +86,12 @@ class MessageBubble extends StatefulWidget {
     this.isLastUserMessage = false,
     this.isResponding = false,
     this.autoExpandExecution = false,
+    this.livePlan = const [],
+    this.playfulWorkHints = false,
+    this.workHintStyles = defaultWorkHintStyles,
     this.onEdit,
     this.onRewind,
+    this.onFork,
     this.planPermission,
     this.onRespondPermission,
     this.subagentLoader,
@@ -568,7 +577,8 @@ class MessageBubbleState extends State<MessageBubble> {
       }
     }
 
-    if (diagnostics.isNotEmpty ||
+    if (message.failed ||
+        diagnostics.isNotEmpty ||
         message.isStreaming ||
         message.workedMs != null ||
         message.turnStartedAt != null) {
@@ -578,6 +588,10 @@ class MessageBubbleState extends State<MessageBubble> {
           message: message,
           theme: theme,
           defaultOpen: autoExpand,
+          livePlan: widget.livePlan,
+          playfulWorkHints: widget.playfulWorkHints,
+          workHintStyles: widget.workHintStyles,
+          previewParts: message.parts.isEmpty ? diagnostics : message.parts,
           contentBuilder: diagnostics.isEmpty
               ? null
               : (_) => ExecutionNodeList(
@@ -795,6 +809,15 @@ class MessageBubbleState extends State<MessageBubble> {
                 Share.share(message.content);
               },
             ),
+            if (widget.onFork != null)
+              ListTile(
+                leading: const Icon(Icons.call_split),
+                title: const Text('从此处分叉会话'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  widget.onFork?.call();
+                },
+              ),
             // 撤销最后一轮 (仅最后一条用户消息 + 非响应中)
             if (widget.isLastUserMessage &&
                 !widget.isResponding &&

@@ -16,13 +16,16 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       var prefs = await SharedPreferences.getInstance();
       expect(autoExpandExecutionFromPrefs(prefs), isFalse);
+      expect(playfulWorkHintsFromPrefs(prefs), isFalse);
       expect(sourcePreviewUnitsFromPrefs(prefs), 4);
       expect(sourcePreviewLimitLabel(20), '5 MB');
       await prefs.setBool(kAutoExpandExecutionPrefKey, true);
+      await prefs.setBool(kPlayfulWorkHintsPrefKey, true);
       await prefs.setInt(kSourcePreviewLimitPrefKey, 42);
       SharedPreferences.resetStatic();
       prefs = await SharedPreferences.getInstance();
       expect(autoExpandExecutionFromPrefs(prefs), isTrue);
+      expect(playfulWorkHintsFromPrefs(prefs), isTrue);
       expect(sourcePreviewUnitsFromPrefs(prefs), 20);
     },
   );

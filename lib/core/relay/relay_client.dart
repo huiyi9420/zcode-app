@@ -8,10 +8,12 @@ import 'package:uuid/uuid.dart';
 
 import '../network/reconnect_policy.dart';
 import '../network/zcode_account_api.dart';
+import 'background_bash_output.dart';
 import 'relay_auth_error.dart';
 import 'relay_events.dart';
 import 'relay_protocol.dart';
 import 'rpc_codec.dart';
+import 'workspace_file_search.dart';
 
 /// Relay 连接配置 (账号链路, 桌面端 3.16+, 实测验证)
 class RelayConfig {
@@ -107,6 +109,7 @@ class RelayClient {
 
   // RPC 请求 ID → completer (rpc-frame 层配对)
   final Map<int, Completer<RpcFrame>> _pendingRpc = {};
+  final Set<int> _privateRpcIds = {};
 
   // RPC 订阅 ID → 事件流控制器 (type=204 事件分发)
   final Map<int, StreamController<SessionEvent>> _eventSubs = {};
@@ -116,6 +119,9 @@ class RelayClient {
 
   // bridge 状态
   int _bridgeGeneration = 0;
+  // Only record the host actually sent in a completed bridge-open request.
+  // ensureBridgeOpen may update navigation hints when reusing a bridge.
+  ({int generation, String workspaceKey, String hostId})? _openedTaskBridge;
   String? _activeBridgeSession;
   String? _currentWorkspaceKey;
   String? _currentTaskId;
@@ -738,6 +744,7 @@ class RelayClient {
     // fail 所有 pending RPC
     final pendingRpc = Map<int, Completer<RpcFrame>>.from(_pendingRpc);
     _pendingRpc.clear();
+    _privateRpcIds.clear();
     for (final entry in pendingRpc.entries) {
       if (!entry.value.isCompleted) {
         entry.value.completeError(TimeoutException('Bridge degraded'));
@@ -790,6 +797,9 @@ class RelayClient {
       'Reopening bridge ($reason): $key (taskId=${_currentTaskId ?? "none"}, attempt ${_degradedCount + 1})',
     );
     _bridgeGeneration++;
+    final generation = _bridgeGeneration;
+    final routedTask = _currentProject == null ? _currentTaskId : null;
+    final routedHost = routedTask == null ? null : _currentTaskHostId;
     _seqCounter = 0;
     _rpcReqId = 0;
     _activeBridgeSession = _genId('bridge');
@@ -804,10 +814,7 @@ class RelayClient {
         'bridgeGeneration': _bridgeGeneration,
         if (_currentRecoveryId != null) 'recoveryId': _currentRecoveryId,
         'workspaceKey': key,
-        if (_currentTaskId != null &&
-            _currentTaskHostId != null &&
-            _currentProject == null)
-          'taskId': _currentTaskId!,
+        if (routedTask != null && routedHost != null) 'taskId': routedTask,
         if (_currentTaskId != null && _currentTaskHostId != null)
           'taskHostId': _currentTaskHostId!,
         if ((_currentTaskId == null || _currentTaskHostId == null) &&
@@ -828,6 +835,13 @@ class RelayClient {
         const Duration(seconds: 15),
         onTimeout: () => throw TimeoutException('RPC init timeout (reconnect)'),
       );
+      if (_bridgeGeneration == generation && routedHost != null) {
+        _openedTaskBridge = (
+          generation: generation,
+          workspaceKey: key,
+          hostId: routedHost,
+        );
+      }
       _log('info', 'Bridge reopened ✓ ($reason)');
       _degradedCount = 0;
     } catch (e) {
@@ -861,6 +875,15 @@ class RelayClient {
           'client_ts': _ts(),
         });
       }
+    }
+
+    // 旧桥在途响应仍要 ACK，但不能参与当前桥的分片或请求配对。
+    final responseSession = frame['bridgeSessionId'];
+    final responseGeneration = frame['bridgeGeneration'];
+    if ((responseSession != null && responseSession != _activeBridgeSession) ||
+        (responseGeneration != null &&
+            responseGeneration != _bridgeGeneration)) {
+      return;
     }
 
     final dataBase64 = frame['dataBase64'] as String?;
@@ -909,6 +932,13 @@ class RelayClient {
       return;
     }
 
+    // 历史报告/文件搜索只信任明确带当前桥身份的响应。
+    if ((rpc.isOk || rpc.isError || rpc.isErrorObject) &&
+        _privateRpcIds.contains(rpc.id) &&
+        (responseSession == null || responseSession != _activeBridgeSession)) {
+      return;
+    }
+
     // RPC Init (bridge 就绪通告)
     if (rpc.isInit && !_rpcReady) {
       _rpcReady = true;
@@ -922,8 +952,14 @@ class RelayClient {
     if (rpc.isOk && rpc.id is int) {
       final id = rpc.id as int;
       final completer = _pendingRpc.remove(id);
+      final isPrivate = _privateRpcIds.remove(id);
       if (completer != null && !completer.isCompleted) {
-        _log('debug', '← RPC #$id OK: body=${_trunc(rpc.body, 800)}');
+        _log(
+          'debug',
+          isPrivate
+              ? '← RPC #$id OK'
+              : '← RPC #$id OK: body=${_trunc(rpc.body, 800)}',
+        );
         completer.complete(rpc);
         return;
       }
@@ -952,7 +988,13 @@ class RelayClient {
     if ((rpc.isError || rpc.isErrorObject) && rpc.id is int) {
       final id = rpc.id as int;
       final completer = _pendingRpc.remove(id);
-      _log('error', '← RPC #$id ERROR: ${rpc.errorMessage}');
+      final isPrivate = _privateRpcIds.remove(id);
+      _log(
+        'error',
+        isPrivate || completer == null
+            ? '← RPC #$id ERROR'
+            : '← RPC #$id ERROR: ${rpc.errorMessage}',
+      );
       if (completer != null && !completer.isCompleted) {
         completer.completeError(RpcException(rpc.errorMessage ?? 'RPC error'));
         return;
@@ -1022,15 +1064,27 @@ class RelayClient {
     final completer = Completer<RpcFrame>();
     _pendingRpc[id] = completer;
 
-    // ★ 详细日志: 发送的 RPC 请求
-    _log('debug', '→ RPC #$id: $channel.$method args=${_trunc(args)}');
+    // 搜索参数包含本机目录和关键词，报告响应包含原文件。只记录方法。
+    final isPrivate =
+        (channel == 'file' && method == 'searchWorkspaceFiles') ||
+        (channel == 'zcode-agent' &&
+            (method == 'conversationWorkflowRunArtifactsV4' ||
+                method == 'conversationWorkflowRunArtifactReadV4'));
+    if (isPrivate) _privateRpcIds.add(id);
+    _log(
+      'debug',
+      isPrivate
+          ? '→ RPC #$id: $channel.$method'
+          : '→ RPC #$id: $channel.$method args=${_trunc(args)}',
+    );
 
     final data = RpcCodec.encodeRequest(id, channel, method, args);
     _sendRpcFrameData(data);
 
     Future.delayed(timeout, () {
-      if (_pendingRpc.containsKey(id)) {
+      if (identical(_pendingRpc[id], completer)) {
         _pendingRpc.remove(id);
+        _privateRpcIds.remove(id);
         completer.completeError(
           TimeoutException('RPC timeout: $channel.$method'),
         );
@@ -1430,6 +1484,11 @@ class RelayClient {
     _currentTaskHostId = taskHostId;
     _currentProject = project;
     _bridgeGeneration++;
+    final generation = _bridgeGeneration;
+    for (final id in _privateRpcIds) {
+      _pendingRpc.remove(id)?.completeError(StateError('RPC bridge changed'));
+    }
+    _privateRpcIds.clear();
     _seqCounter = 0;
     _rpcReqId = 0;
     final bridgeSessionId = _genId('bridge');
@@ -1510,6 +1569,15 @@ class RelayClient {
     );
     _log('info', 'bridge open 完成 (RPC ready, 总耗时 ${sw.elapsedMilliseconds}ms)');
 
+    if (_bridgeGeneration == generation &&
+        effTaskId != null &&
+        taskHostId != null) {
+      _openedTaskBridge = (
+        generation: generation,
+        workspaceKey: workspaceKey,
+        hostId: taskHostId,
+      );
+    }
     return {'bridgeSessionId': bridgeSessionId, 'rpcReady': true};
   }
 
@@ -2145,6 +2213,101 @@ class RelayClient {
     return sessionId;
   }
 
+  /// Reuse only a completed identity/host-bound bridge. Never opens a bridge.
+  WorkspaceSearchSelection? confirmedFileSearchRoute({
+    required String rootPath,
+    required String identity,
+    required String hostId,
+  }) {
+    final portable = rootPath.replaceAll(r'\', '/');
+    final isAbsolute =
+        portable.startsWith('/') || RegExp(r'^[A-Za-z]:/').hasMatch(portable);
+    final components = portable.split('/').skip(1);
+    if (!isAbsolute ||
+        components.any((p) => p.isEmpty || p == '.' || p == '..') ||
+        portable.contains(RegExp(r'[\x00-\x1f]')) ||
+        !_rpcReady ||
+        identity.isEmpty ||
+        hostId.isEmpty ||
+        _openedTaskBridge !=
+            (
+              generation: _bridgeGeneration,
+              workspaceKey: identity,
+              hostId: hostId,
+            )) {
+      return null;
+    }
+    return WorkspaceSearchSelection(
+      rootPath: rootPath,
+      identity: identity,
+      hostId: hostId,
+      generation: _bridgeGeneration,
+    );
+  }
+
+  Future<WorkspaceSearchResult> searchConfirmedWorkspaceFiles(
+    WorkspaceSearchSelection selection,
+    String query,
+  ) {
+    final search = WorkspaceFileSearch(
+      (channel, method, args) async {
+        final response = await _rpcCall(
+          channel,
+          method,
+          args,
+          timeout: const Duration(seconds: 5),
+        );
+        return response.body;
+      },
+      () => confirmedFileSearchRoute(
+        rootPath: selection.rootPath,
+        identity: selection.identity,
+        hostId: selection.hostId,
+      ),
+    );
+    return search.search(selection, query);
+  }
+
+  /// Read only: an already-open confirmed host route is required; this never
+  /// opens another bridge, reads a path, or issues a terminal command.
+  Future<BackgroundBashOutput> backgroundBashOutputV4({
+    required String workspacePath,
+    String? workspaceIdentity,
+    required String sessionId,
+    required String hostId,
+    required String workId,
+  }) async {
+    final route = (
+      generation: _bridgeGeneration,
+      workspaceKey: workspaceIdentity ?? workspacePath,
+      hostId: hostId,
+    );
+    if (!_rpcReady ||
+        route != _openedTaskBridge ||
+        sessionId.isEmpty ||
+        hostId.isEmpty ||
+        workId.isEmpty) {
+      return BackgroundBashOutput.unavailable;
+    }
+    try {
+      final resp = await _rpcCall('zcode-agent', 'backgroundBashOutputV4', [
+        {
+          'workspacePath': workspacePath,
+          if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
+          'sessionId': sessionId,
+          'workId': workId,
+        },
+      ], timeout: const Duration(seconds: 5));
+      if (!_rpcReady ||
+          _bridgeGeneration != route.generation ||
+          route != _openedTaskBridge)
+        return BackgroundBashOutput.unavailable;
+      return BackgroundBashOutput.fromWire(resp.body, workId);
+    } catch (_) {
+      return BackgroundBashOutput.unavailable;
+    }
+  }
+
   /// V4 取消后台工作 (后台终端/子代理) — sendConversationCommandV4(type: cancelBackgroundWork)
   ///
   /// CAS 命令: 必须带当前 baseRevision/baseLogEpoch,
@@ -2185,6 +2348,73 @@ class RelayClient {
     ]);
     if (resp.body is Map) return resp.body as Map<String, dynamic>;
     return {'raw': resp.body};
+  }
+
+  /// Scope reports to the explicitly opened task route, not a project fallback.
+  WorkspaceSearchSelection? currentWorkflowReportRoute({
+    required String workspacePath,
+    required String? workspaceIdentity,
+    required String sessionId,
+    required String hostId,
+  }) {
+    final route = _openedTaskBridge;
+    if (!_rpcReady ||
+        !_v4HandshakeDone ||
+        route == null ||
+        route.generation != _bridgeGeneration ||
+        route.workspaceKey != workspaceIdentity ||
+        route.hostId != hostId ||
+        _currentTaskId != sessionId ||
+        workspaceIdentity == null ||
+        workspaceIdentity.isEmpty ||
+        workspacePath.isEmpty ||
+        sessionId.isEmpty ||
+        hostId.isEmpty) {
+      return null;
+    }
+    return WorkspaceSearchSelection(
+      rootPath: workspacePath,
+      identity: workspaceIdentity,
+      hostId: hostId,
+      generation: route.generation,
+    );
+  }
+
+  Future<Object?> workflowReportCall(
+    WorkspaceSearchSelection route,
+    String sessionId,
+    String channel,
+    String method,
+    List<Map<String, Object>> args,
+  ) async {
+    bool current() =>
+        currentWorkflowReportRoute(
+          workspacePath: route.rootPath,
+          workspaceIdentity: route.identity,
+          sessionId: sessionId,
+          hostId: route.hostId,
+        ) ==
+        route;
+    if (channel != 'zcode-agent' ||
+        !const {
+          'conversationWorkflowRunArtifactsV4',
+          'conversationWorkflowRunArtifactReadV4',
+        }.contains(method) ||
+        args.length != 1 ||
+        args.single['workspacePath'] != route.rootPath ||
+        args.single['workspaceIdentity'] != route.identity ||
+        args.single['sessionId'] != sessionId ||
+        !current()) {
+      throw StateError('Workflow report route unavailable');
+    }
+    final response = await _rpcCall(
+      channel,
+      method,
+      args,
+      timeout: const Duration(seconds: 8),
+    );
+    if (!current()) throw StateError('Workflow report route changed');
+    return response.body;
   }
 
   /// The official desktop session journal. Both methods are read-only.

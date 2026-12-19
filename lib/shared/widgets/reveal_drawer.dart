@@ -29,6 +29,7 @@ class RevealDrawer extends StatefulWidget {
     required this.child,
     this.backdropColor = AppColors.darkBg,
     this.openSwipeEdgeWidth,
+    this.excludePageFocusWhenOpen = false,
   });
 
   /// 抽屉内容 (不含宽度/背景壳, 由本组件负责)
@@ -36,6 +37,9 @@ class RevealDrawer extends StatefulWidget {
 
   /// Null preserves full-width swipe; otherwise start close to the left edge.
   final double? openSwipeEdgeWidth;
+
+  /// A page pushed aside by the drawer should not retain or regain input focus.
+  final bool excludePageFocusWhenOpen;
 
   /// 被推开的主页面
   final Widget child;
@@ -387,7 +391,12 @@ class RevealDrawerState extends State<RevealDrawer>
                                 children: [
                                   AbsorbPointer(
                                     absorbing: settled,
-                                    child: widget.child,
+                                    child: ExcludeFocus(
+                                      excluding:
+                                          widget.excludePageFocusWhenOpen &&
+                                          settled,
+                                      child: widget.child,
+                                    ),
                                   ),
                                   // 提亮纱: 页面自身底色 (暗色 #08090A) 比抽
                                   // 屉壳 (#15161A) 深一档, 打开时被读成"右侧

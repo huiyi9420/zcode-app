@@ -9,6 +9,8 @@ class ComposerStatusBar extends StatefulWidget {
   final List<PlanItem> plan;
   final bool responding;
   final int active;
+  final int ended;
+  final bool showActivityHistory;
   final VoidCallback onPlan;
   final VoidCallback onAgents;
   final ComposerGitStats? changes;
@@ -19,6 +21,8 @@ class ComposerStatusBar extends StatefulWidget {
     required this.plan,
     required this.responding,
     required this.active,
+    this.ended = 0,
+    this.showActivityHistory = false,
     required this.onPlan,
     required this.onAgents,
     this.changes,
@@ -64,7 +68,11 @@ class _ComposerStatusBarState extends State<ComposerStatusBar> {
     final changes = widget.changes;
     final showChanges =
         changes != null && changes.files > 0 && widget.onChanges != null;
-    if (plan.isEmpty && widget.active == 0 && !showChanges) {
+    if (plan.isEmpty &&
+        widget.active == 0 &&
+        widget.ended == 0 &&
+        !widget.showActivityHistory &&
+        !showChanges) {
       _overflowed = false;
       return const SizedBox.shrink();
     }
@@ -77,7 +85,7 @@ class _ComposerStatusBarState extends State<ComposerStatusBar> {
         plan.any((item) => item.status == TodoStatus.inProgress);
     final phase = done == plan.length ? '已完成' : (running ? '处理中' : '待处理');
     Widget chip(
-      IconData icon,
+      Widget icon,
       String tooltip,
       String caption,
       VoidCallback press,
@@ -87,7 +95,10 @@ class _ComposerStatusBarState extends State<ComposerStatusBar> {
         visualDensity: VisualDensity.compact,
         materialTapTargetSize: MaterialTapTargetSize.padded,
         shape: const StadiumBorder(),
-        avatar: Icon(icon, size: 15),
+        avatar: IconTheme.merge(
+          data: const IconThemeData(size: 15),
+          child: icon,
+        ),
         label: Text(caption, maxLines: 1, overflow: TextOverflow.ellipsis),
         labelStyle: theme.textTheme.labelMedium,
         onPressed: press,
@@ -96,21 +107,35 @@ class _ComposerStatusBarState extends State<ComposerStatusBar> {
     final chips = [
       if (plan.isNotEmpty)
         chip(
-          Icons.checklist_rounded,
+          const Icon(Icons.checklist_rounded),
           '查看任务进度',
           '$phase $done/${plan.length}',
           widget.onPlan,
         ),
       if (widget.active > 0)
         chip(
-          Icons.account_tree_outlined,
+          const _ActiveMonitorIcon(),
           '查看活跃任务',
           '活跃中 ${widget.active}',
           widget.onAgents,
         ),
+      if (widget.active == 0 && widget.ended > 0)
+        chip(
+          const Icon(Icons.monitor_heart_outlined),
+          '查看已结束的活动',
+          '已结束 ${widget.ended}',
+          widget.onAgents,
+        )
+      else if (widget.active == 0 && widget.showActivityHistory)
+        chip(
+          const Icon(Icons.monitor_heart_outlined),
+          '查看活动历史',
+          '活动历史',
+          widget.onAgents,
+        ),
       if (showChanges)
         chip(
-          Icons.difference_outlined,
+          const Icon(Icons.difference_outlined),
           '查看文件变更 · ${changes.files} 个文件 · +${changes.added} −${changes.removed}',
           '${changes.files} 个变更 +${changes.added} −${changes.removed}',
           widget.onChanges!,
@@ -193,4 +218,67 @@ class ComposerPlanSheet extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Desktop-style activity monitor, distinct from the workflow tree.
+class _ActiveMonitorIcon extends StatelessWidget {
+  const _ActiveMonitorIcon();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = IconTheme.of(context);
+    return CustomPaint(
+      key: const ValueKey('composer-active-monitor'),
+      size: const Size.square(15),
+      painter: _ActiveMonitorPainter(
+        (theme.color ?? Theme.of(context).colorScheme.onSurface).withValues(
+          alpha: theme.opacity ?? 1,
+        ),
+      ),
+    );
+  }
+}
+
+class _ActiveMonitorPainter extends CustomPainter {
+  const _ActiveMonitorPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24, size.height / 24);
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTRB(2, 3, 22, 17),
+        const Radius.circular(2),
+      ),
+      stroke,
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(5, 10.5)
+        ..lineTo(8, 10.5)
+        ..lineTo(10, 7)
+        ..lineTo(13, 13.5)
+        ..lineTo(15, 10.5)
+        ..lineTo(19, 10.5)
+        ..moveTo(12, 17)
+        ..lineTo(12, 21)
+        ..moveTo(8, 21)
+        ..lineTo(16, 21),
+      stroke,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_ActiveMonitorPainter oldDelegate) =>
+      color != oldDelegate.color;
 }

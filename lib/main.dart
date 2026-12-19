@@ -89,6 +89,12 @@ void main() async {
         autoExpandExecutionProvider.overrideWith(
           (ref) => autoExpandExecutionFromPrefs(prefs),
         ),
+        playfulWorkHintsProvider.overrideWith(
+          (ref) => playfulWorkHintsFromPrefs(prefs),
+        ),
+        workHintStylesProvider.overrideWith(
+          (ref) => workHintStylesFromPrefs(prefs),
+        ),
         sourcePreviewLimitProvider.overrideWith(
           (ref) => sourcePreviewUnitsFromPrefs(prefs),
         ),

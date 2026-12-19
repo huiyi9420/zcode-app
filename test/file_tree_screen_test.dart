@@ -1,3 +1,4 @@
+import 'dart:async';
 // FileTreeScreen widget 测试 (不跑 golden): 三态/展开/长按菜单/过滤门控/加入对话。
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:zcode_app/core/relay/file_api.dart';
 import 'package:zcode_app/core/relay/git_api.dart';
+import 'package:zcode_app/core/relay/workspace_file_search.dart';
 import 'package:zcode_app/features/files/screens/file_tree_screen.dart';
 import 'package:zcode_app/providers/file_tree_provider.dart';
 import 'package:zcode_app/providers/git_provider.dart';
@@ -31,7 +33,11 @@ class FakeFileApi implements FileApi {
 }
 
 class FakeGitApi implements GitApi {
-  FakeGitApi({this.changes = const [], this.ignored = const [], this.isRepo = true});
+  FakeGitApi({
+    this.changes = const [],
+    this.ignored = const [],
+    this.isRepo = true,
+  });
   final List<GitChange> changes;
   final List<String> ignored;
   final bool isRepo;
@@ -63,38 +69,133 @@ class FakeGitApi implements GitApi {
 const treeRef = FileTreeRef(workspacePath: '/ws');
 
 final rootEntries = [
-  const FileEntry(name: 'lib', path: '/ws/lib', type: 'directory', isSymbolicLink: false),
-  const FileEntry(name: 'README.md', path: '/ws/README.md', type: 'file', isSymbolicLink: false),
+  const FileEntry(
+    name: 'lib',
+    path: '/ws/lib',
+    type: 'directory',
+    isSymbolicLink: false,
+  ),
+  const FileEntry(
+    name: 'README.md',
+    path: '/ws/README.md',
+    type: 'file',
+    isSymbolicLink: false,
+  ),
 ];
 
 // 形参放宽为 FileApi: 根读取失败用例传 _FailingFileApi (非 FakeFileApi 子类)。
-Widget wrap(Widget child, FileApi api, FakeGitApi git) => ProviderScope(
+Widget wrap(
+  Widget child,
+  FileApi api,
+  FakeGitApi git, {
+  FileTreeSearchBinding? search,
+}) => ProviderScope(
   overrides: [
+    if (search != null)
+      fileTreeSearchBindingProvider.overrideWith((ref, target) => search),
     fileApiProvider.overrideWith((ref) => api),
     gitApiProvider.overrideWith((ref) => git),
-    gitAvailabilityProvider.overrideWith((ref, arg) => Future.value(git.isRepo)),
+    gitAvailabilityProvider.overrideWith(
+      (ref, arg) => Future.value(git.isRepo),
+    ),
   ],
   child: MaterialApp(home: child),
 );
 
-Future<void> pump(WidgetTester tester, FakeFileApi api, FakeGitApi git,
-    {void Function(String)? onAddToChat}) async {
-  await tester.pumpWidget(wrap(
-    FileTreeScreen(treeRef: treeRef, onAddToChat: onAddToChat ?? (_) {}),
-    api,
-    git,
-  ));
+Future<void> pump(
+  WidgetTester tester,
+  FakeFileApi api,
+  FakeGitApi git, {
+  void Function(String)? onAddToChat,
+}) async {
+  await tester.pumpWidget(
+    wrap(
+      FileTreeScreen(treeRef: treeRef, onAddToChat: onAddToChat ?? (_) {}),
+      api,
+      git,
+    ),
+  );
   await tester.pumpAndSettle();
 }
 
 void main() {
+  testWidgets(
+    'workspace filename search uses current scope, then falls back clearly',
+    (tester) async {
+      final requests = <String>[];
+      final first = Completer<WorkspaceSearchResult>();
+      const route = WorkspaceSearchSelection(
+        rootPath: '/ws',
+        identity: 'fixture',
+        hostId: 'fixture-host',
+        generation: 3,
+      );
+      await tester.pumpWidget(
+        wrap(
+          FileTreeScreen(treeRef: treeRef, onAddToChat: (_) {}),
+          FakeFileApi({'/ws': rootEntries}),
+          FakeGitApi(),
+          search: (
+            route: route,
+            isCurrent: () => true,
+            search: (bound, q) async {
+              expect(bound, route);
+              requests.add(q);
+              return switch (q) {
+                'old' => first.future,
+                'new' => (
+                  status: WorkspaceSearchStatus.ready,
+                  hits: const [
+                    WorkspaceSearchHit('unexpanded/new.dart', false),
+                  ],
+                ),
+                _ => (
+                  status: WorkspaceSearchStatus.unavailable,
+                  hits: const <WorkspaceSearchHit>[],
+                ),
+              };
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'old');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.enterText(field, 'new');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(requests, ['old', 'new']);
+      expect(find.text('unexpanded/new.dart'), findsOneWidget);
+      first.complete((
+        status: WorkspaceSearchStatus.ready,
+        hits: const [WorkspaceSearchHit('old.dart', false)],
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('old.dart'), findsNothing);
+      await tester.enterText(field, 'README');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(find.text('当前仅搜索已加载文件和目录'), findsOneWidget);
+      expect(find.text('README.md'), findsOneWidget);
+    },
+  );
+
   testWidgets('变更过滤默认关 (网页实证 useState(!1)); 切「仅变更」后未命中剪枝', (tester) async {
-    await pump(tester, FakeFileApi({'/ws': rootEntries}), FakeGitApi(changes: [
-      GitChange.fromJson({
-        'path': '/ws/lib/a.dart', 'repoRelativePath': 'lib/a.dart',
-        'workspaceRelativePath': 'lib/a.dart', 'kind': 'modified',
-      }),
-    ]));
+    await pump(
+      tester,
+      FakeFileApi({'/ws': rootEntries}),
+      FakeGitApi(
+        changes: [
+          GitChange.fromJson({
+            'path': '/ws/lib/a.dart',
+            'repoRelativePath': 'lib/a.dart',
+            'workspaceRelativePath': 'lib/a.dart',
+            'kind': 'modified',
+          }),
+        ],
+      ),
+    );
     expect(find.text('文件树'), findsOneWidget);
     // 默认显示全部 (网页 bundle useState(!1) 实证)
     expect(find.text('lib'), findsOneWidget);
@@ -112,8 +213,18 @@ void main() {
       FakeFileApi({
         '/ws': rootEntries,
         '/ws/lib': [
-          const FileEntry(name: 'node_modules', path: '/ws/lib/node_modules', type: 'directory', isSymbolicLink: false),
-          const FileEntry(name: 'a.dart', path: '/ws/lib/a.dart', type: 'file', isSymbolicLink: false),
+          const FileEntry(
+            name: 'node_modules',
+            path: '/ws/lib/node_modules',
+            type: 'directory',
+            isSymbolicLink: false,
+          ),
+          const FileEntry(
+            name: 'a.dart',
+            path: '/ws/lib/a.dart',
+            type: 'file',
+            isSymbolicLink: false,
+          ),
         ],
       }),
       FakeGitApi(ignored: ['/ws/lib/node_modules']),
@@ -145,29 +256,35 @@ void main() {
 
   testWidgets('「加入对话」: pop 自身并回调相对路径 (不带 @)', (tester) async {
     String? added;
-    await tester.pumpWidget(ProviderScope(
-      overrides: [
-        fileApiProvider.overrideWith((ref) => FakeFileApi({'/ws': rootEntries})),
-        gitApiProvider.overrideWith((ref) => FakeGitApi()),
-        gitAvailabilityProvider.overrideWith((ref, arg) => Future.value(true)),
-      ],
-      child: MaterialApp(
-        home: Builder(
-          builder: (ctx) => TextButton(
-            onPressed: () => Navigator.push(
-              ctx,
-              MaterialPageRoute<void>(
-                builder: (_) => FileTreeScreen(
-                  treeRef: treeRef,
-                  onAddToChat: (rel) => added = rel,
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          fileApiProvider.overrideWith(
+            (ref) => FakeFileApi({'/ws': rootEntries}),
+          ),
+          gitApiProvider.overrideWith((ref) => FakeGitApi()),
+          gitAvailabilityProvider.overrideWith(
+            (ref, arg) => Future.value(true),
+          ),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => Navigator.push(
+                ctx,
+                MaterialPageRoute<void>(
+                  builder: (_) => FileTreeScreen(
+                    treeRef: treeRef,
+                    onAddToChat: (rel) => added = rel,
+                  ),
                 ),
               ),
+              child: const Text('OPEN'),
             ),
-            child: const Text('OPEN'),
           ),
         ),
       ),
-    ));
+    );
     await tester.tap(find.text('OPEN'));
     await tester.pumpAndSettle();
     await tester.longPress(find.text('README.md'));
@@ -196,11 +313,13 @@ void main() {
 
   testWidgets('根读取失败: 「读取失败 + 重试」空态', (tester) async {
     final failing = _FailingFileApi();
-    await tester.pumpWidget(wrap(
-      FileTreeScreen(treeRef: treeRef, onAddToChat: (_) {}),
-      failing,
-      FakeGitApi(),
-    ));
+    await tester.pumpWidget(
+      wrap(
+        FileTreeScreen(treeRef: treeRef, onAddToChat: (_) {}),
+        failing,
+        FakeGitApi(),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('读取失败'), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);

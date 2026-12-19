@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../../providers/chat_provider.dart' hide QuestionOption;
 import '../../../shared/theme/app_design_tokens.dart';
 import 'approval_cards.dart' show QuestionOption;
+import 'chat_keyboard_dismiss_region.dart';
 
 /// AI 提问答题底部弹窗 (AskUserQuestion)
 ///
@@ -15,7 +16,7 @@ Future<void> showQuestionSheet(
   BuildContext context, {
   required AskUserQuestion question,
   required ThemeData theme,
-  required void Function({
+  required Future<void> Function({
     bool decline,
     Map<int, List<String>> selectedValues,
     Map<int, String> customAnswers,
@@ -27,36 +28,43 @@ Future<void> showQuestionSheet(
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (ctx) =>
-        _QuestionSheet(question: question, theme: theme, onAnswer: onAnswer),
+        QuestionForm(question: question, theme: theme, onAnswer: onAnswer),
   );
 }
 
-class _QuestionSheet extends StatefulWidget {
+class QuestionForm extends StatefulWidget {
   final AskUserQuestion question;
   final ThemeData theme;
-  final void Function({
+  final bool inline;
+  final bool keyboardVisible;
+  final Future<void> Function({
     bool decline,
     Map<int, List<String>> selectedValues,
     Map<int, String> customAnswers,
   })
   onAnswer;
 
-  const _QuestionSheet({
+  const QuestionForm({
+    super.key,
+    this.inline = false,
+    this.keyboardVisible = false,
     required this.question,
     required this.theme,
     required this.onAnswer,
   });
 
   @override
-  State<_QuestionSheet> createState() => _QuestionSheetState();
+  State<QuestionForm> createState() => _QuestionSheetState();
 }
 
-class _QuestionSheetState extends State<_QuestionSheet> {
+class _QuestionSheetState extends State<QuestionForm> {
   /// 每题选中的选项 value 集合 (按题下标; 提交时按选项顺序重排)
   final Map<int, Set<String>> _selected = {};
+  bool _submitting = false;
 
   /// 每题自定义回答输入框
   late final List<TextEditingController> _customControllers;
+  final _answerFocus = FocusScopeNode(debugLabel: 'question answers');
 
   @override
   void initState() {
@@ -72,6 +80,7 @@ class _QuestionSheetState extends State<_QuestionSheet> {
     for (final c in _customControllers) {
       c.dispose();
     }
+    _answerFocus.dispose();
     super.dispose();
   }
 
@@ -85,7 +94,7 @@ class _QuestionSheetState extends State<_QuestionSheet> {
     return false;
   }
 
-  void _submit() {
+  Future<void> _submit() async {
     final questions = widget.question.questions;
     final selectedValues = <int, List<String>>{};
     for (var i = 0; i < questions.length; i++) {
@@ -103,21 +112,38 @@ class _QuestionSheetState extends State<_QuestionSheet> {
       final text = _customControllers[i].text;
       if (text.trim().isNotEmpty) customAnswers[i] = text;
     }
-    widget.onAnswer(
-      decline: false,
-      selectedValues: selectedValues,
-      customAnswers: customAnswers,
-    );
-    Navigator.of(context).pop();
+    await _finish(false, selectedValues, customAnswers);
   }
 
-  void _decline() {
-    widget.onAnswer(
-      decline: true,
-      selectedValues: const {},
-      customAnswers: const {},
-    );
-    Navigator.of(context).pop();
+  Future<void> _decline() => _finish(true, const {}, const {});
+
+  Future<void> _finish(
+    bool decline,
+    Map<int, List<String>> selectedValues,
+    Map<int, String> customAnswers,
+  ) async {
+    if (_submitting) return;
+    if (!widget.inline) {
+      final submitted = widget.onAnswer(
+        decline: decline,
+        selectedValues: selectedValues,
+        customAnswers: customAnswers,
+      );
+      Navigator.of(context).pop();
+      await submitted;
+      return;
+    }
+    _answerFocus.unfocus();
+    setState(() => _submitting = true);
+    try {
+      await widget.onAnswer(
+        decline: decline,
+        selectedValues: selectedValues,
+        customAnswers: customAnswers,
+      );
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
   }
 
   @override
@@ -125,11 +151,36 @@ class _QuestionSheetState extends State<_QuestionSheet> {
     final theme = widget.theme;
     final questions = widget.question.questions;
     final header = questions.first.header;
+    final ios = theme.platform == TargetPlatform.iOS;
+    final keyboardInset = ios && !widget.inline
+        ? MediaQuery.viewInsetsOf(context).bottom
+        : 0.0;
+    final canDismissKeyboard = widget.keyboardVisible || keyboardInset > 0;
+    final scroll = SingleChildScrollView(
+      physics: canDismissKeyboard
+          ? const AlwaysScrollableScrollPhysics()
+          : null,
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.lg,
+        AppSpacing.md,
+        AppSpacing.lg,
+        AppSpacing.md,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < questions.length; i++)
+            _buildQuestion(i, questions[i], theme),
+        ],
+      ),
+    );
 
-    return Container(
+    final sheet = Container(
       // 内容超高时封顶, 内部滚动 (普通固定高度 sheet)
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+        maxHeight:
+            MediaQuery.sizeOf(context).height *
+            (widget.inline ? (widget.keyboardVisible ? 0.36 : 0.5) : 0.85),
       ),
       decoration: BoxDecoration(
         // 与全 app 底部弹层一致的不透明提升面 (execution_trace 同款)
@@ -137,9 +188,9 @@ class _QuestionSheetState extends State<_QuestionSheet> {
           theme.colorScheme.surfaceContainerHigh,
           theme.colorScheme.surfaceContainerLowest,
         ),
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(AppRadius.lg),
-        ),
+        borderRadius: widget.inline
+            ? BorderRadius.circular(AppRadius.lg)
+            : const BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
         border: Border(
           top: BorderSide(
             color: theme.colorScheme.outlineVariant.withValues(alpha: 0.2),
@@ -148,24 +199,27 @@ class _QuestionSheetState extends State<_QuestionSheet> {
       ),
       child: SafeArea(
         top: false,
+        bottom: !widget.inline,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // drag handle
-            Center(
-              child: Container(
-                width: 36,
-                height: 4,
-                margin: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.onSurfaceVariant.withValues(
-                    alpha: 0.4,
+            if (widget.inline) const SizedBox(height: AppSpacing.sm),
+            if (!widget.inline)
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.onSurfaceVariant.withValues(
+                      alpha: 0.4,
+                    ),
+                    borderRadius: BorderRadius.circular(2),
                   ),
-                  borderRadius: BorderRadius.circular(2),
                 ),
               ),
-            ),
             // 标题行
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
@@ -179,7 +233,9 @@ class _QuestionSheetState extends State<_QuestionSheet> {
                   const SizedBox(width: AppSpacing.sm),
                   Expanded(
                     child: Text(
-                      header.isNotEmpty ? header : 'AI 有个问题',
+                      header.isNotEmpty
+                          ? header
+                          : (widget.inline ? '等待你的决定' : 'AI 有个问题'),
                       style: theme.textTheme.titleSmall?.copyWith(
                         color: AppColors.accent,
                         fontWeight: FontWeight.w600,
@@ -189,23 +245,28 @@ class _QuestionSheetState extends State<_QuestionSheet> {
                 ],
               ),
             ),
-            // 题目列表 (超高内部滚动)
-            Flexible(
-              child: SingleChildScrollView(
+            if (widget.inline)
+              Padding(
                 padding: const EdgeInsets.fromLTRB(
                   AppSpacing.lg,
-                  AppSpacing.md,
+                  3,
                   AppSpacing.lg,
-                  AppSpacing.md,
+                  0,
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (var i = 0; i < questions.length; i++)
-                      _buildQuestion(i, questions[i], theme),
-                  ],
+                child: Text(
+                  '也可以直接发消息，跳过这次提问。',
+                  style: theme.textTheme.labelSmall,
                 ),
               ),
+            // 题目列表 (超高内部滚动)
+            Flexible(
+              child: ios
+                  ? ChatKeyboardDismissRegion(
+                      keyboardVisible: canDismissKeyboard,
+                      composerFocus: _answerFocus,
+                      child: scroll,
+                    )
+                  : scroll,
             ),
             // 底部按钮行
             Padding(
@@ -219,18 +280,18 @@ class _QuestionSheetState extends State<_QuestionSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton(
-                      onPressed: _decline,
+                      onPressed: _submitting ? null : _decline,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: AppColors.danger,
                         minimumSize: const Size.fromHeight(44),
                       ),
-                      child: const Text('忽略'),
+                      child: Text(widget.inline ? '跳过' : '忽略'),
                     ),
                   ),
                   const SizedBox(width: AppSpacing.sm),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: _canSubmit() ? _submit : null,
+                      onPressed: !_submitting && _canSubmit() ? _submit : null,
                       icon: const Icon(Icons.check_rounded, size: 18),
                       label: const Text('提交回答'),
                       style: FilledButton.styleFrom(
@@ -246,6 +307,11 @@ class _QuestionSheetState extends State<_QuestionSheet> {
           ],
         ),
       ),
+    );
+    if (!ios) return sheet;
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboardInset),
+      child: FocusScope(node: _answerFocus, child: sheet),
     );
   }
 

@@ -3,6 +3,7 @@ import 'package:gpt_markdown/gpt_markdown.dart';
 
 import '../../../shared/theme/app_design_tokens.dart';
 import '../../../shared/widgets/ai_markdown.dart';
+import '../../../shared/widgets/markdown_table_tools.dart';
 
 /// 流式 Markdown 冻结渲染: 把仍在增长的文本切成「冻结前缀 + 活尾段」。
 ///
@@ -64,6 +65,8 @@ class _FrozenTailMarkdownState extends State<FrozenTailMarkdown> {
   Widget? _frozenWidget;
 
   /// 上 tick 的全文与返回的 widget — 文本未变时原样复用。
+  String? _tableSource;
+  List<List<List<String>>> _tables = const [];
   String? _lastData;
   Widget? _lastResult;
 
@@ -138,7 +141,37 @@ class _FrozenTailMarkdownState extends State<FrozenTailMarkdown> {
       _frozenWidget = null;
       _lastData = null;
       _lastResult = null;
-      return _md(data, streaming: false);
+      final markdown = _md(data, streaming: false);
+      if (Theme.of(context).platform != TargetPlatform.iOS) return markdown;
+      if (_tableSource != data) {
+        _tableSource = data;
+        _tables = chatMarkdownTables(data);
+      }
+      if (_tables.isEmpty) return markdown;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          markdown,
+          Wrap(
+            children: [
+              for (var i = 0; i < _tables.length; i++)
+                TextButton.icon(
+                  icon: const Icon(Icons.table_chart_outlined),
+                  label: Text(_tables.length == 1 ? '预览表格' : '预览表格 ${i + 1}'),
+                  onPressed: () {
+                    final rows = _tables[i];
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute(
+                        builder: (_) => ChatTablePreview(rows: rows),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        ],
+      );
     }
 
     // 本 tick 文本没变 (别处的 delta 触发的重建): 原样复用。

@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -6,6 +7,7 @@ import '../../../core/relay/workflow_runs.dart';
 import '../../../shared/widgets/chat_tool_panel.dart';
 import '../../../providers/chat_provider.dart';
 import 'workflow_actor_session.dart';
+import 'workflow_report_panel.dart';
 
 Future<void> showWorkflowDirectory(BuildContext context, ChatRef chat) =>
     showModalBottomSheet<void>(
@@ -378,6 +380,21 @@ class _WorkflowRunDetailState extends ConsumerState<WorkflowRunDetail> {
                   ),
                 ),
               ],
+              if (defaultTargetPlatform == TargetPlatform.iOS && !run.isActive)
+                ListTile(
+                  leading: const Icon(Icons.description_outlined),
+                  title: const Text('工作流报告'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    CupertinoPageRoute<void>(
+                      builder: (_) => WorkflowReportPanel(
+                        open: () => ref
+                            .read(chatProvider(widget.chat).notifier)
+                            .openWorkflowReports(run.id),
+                      ),
+                    ),
+                  ),
+                ),
               if (run.error.isNotEmpty)
                 ListTile(title: const Text('失败信息'), subtitle: Text(run.error)),
               if (run.result.isNotEmpty)

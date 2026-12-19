@@ -360,6 +360,7 @@ class V4Config {
   final List<String> thoughtLevels;
   final String followupMode;
   final String mode;
+  final Map<String, dynamic> raw;
 
   V4Config({
     this.provider = '',
@@ -368,6 +369,7 @@ class V4Config {
     this.thoughtLevels = const ['max', 'medium', 'nothink'],
     this.followupMode = 'queue',
     this.mode = 'build',
+    this.raw = const {},
   });
 
   factory V4Config.fromJson(Map<String, dynamic> j) => V4Config(
@@ -379,6 +381,7 @@ class V4Config {
         .toList(),
     followupMode: j['followupMode'] as String? ?? 'queue',
     mode: j['mode'] as String? ?? 'build',
+    raw: j,
   );
 
   /// 完整模型 ID: "provider/model"
@@ -661,6 +664,7 @@ class V4TurnHeaderRow extends V4Row {
   /// 桌面端 (AssistantMessage interrupted prop) 对应场景:
   /// 打断的轮次无"尾段正文" → 整轮展开, 不折叠过程。
   bool get isInterrupted => state == 'completedInterrupted';
+  bool get isFailed => state == 'failed';
 
   /// 计算工作时长 (对齐桌面端 hyt: activeMs > endedAt-startedAt)。
   /// 运行中返回 null, 由 UI 用 startedAt 实时跳动。
@@ -757,6 +761,7 @@ class V4AssistantTextRow extends V4Row {
   final String text;
   final String state; // streaming|complete|interrupted|failed
   final String? model;
+  final String? entityId;
   final String? feedback; // like|dislike|null
 
   V4AssistantTextRow({
@@ -767,6 +772,7 @@ class V4AssistantTextRow extends V4Row {
     this.state = 'streaming',
     this.model,
     this.feedback,
+    this.entityId,
   });
 
   factory V4AssistantTextRow.fromJson(Map<String, dynamic> j) =>
@@ -778,6 +784,7 @@ class V4AssistantTextRow extends V4Row {
         state: j['state'] as String? ?? 'streaming',
         model: j['model'] as String?,
         feedback: j['feedback'] as String?,
+        entityId: j['entityId'] is String ? j['entityId'] as String : null,
       );
 
   V4AssistantTextRow copyWith({
@@ -793,6 +800,7 @@ class V4AssistantTextRow extends V4Row {
     state: state ?? this.state,
     model: model ?? this.model,
     feedback: feedback ?? this.feedback,
+    entityId: entityId,
   );
 
   @override
@@ -801,6 +809,7 @@ class V4AssistantTextRow extends V4Row {
     'rowId': rowId,
     'text': text,
     'state': state,
+    if (entityId != null) 'entityId': entityId,
   };
 }
 

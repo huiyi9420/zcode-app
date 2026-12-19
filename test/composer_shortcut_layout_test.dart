@@ -67,25 +67,33 @@ void main() {
     },
   );
 
-  testWidgets('three switches persist independently and all can be disabled', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    expect(composerShortcutsFromPrefs(prefs), defaultComposerShortcuts);
-    await tester.pumpWidget(
-      const ProviderScope(
-        child: MaterialApp(home: ComposerShortcutSettingsScreen()),
-      ),
-    );
-    for (final item in ComposerShortcut.values) {
-      await tester.tap(find.text(item.label));
+  testWidgets(
+    'shortcut switches persist independently and all can be disabled',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      expect(composerShortcutsFromPrefs(prefs), defaultComposerShortcuts);
+      await tester.pumpWidget(
+        const ProviderScope(
+          child: MaterialApp(home: ComposerShortcutSettingsScreen()),
+        ),
+      );
+      for (final item in ComposerShortcut.values) {
+        if (!defaultComposerShortcuts.contains(item)) continue;
+        await tester.tap(find.text(item.label));
+        await tester.pumpAndSettle();
+        expect(composerShortcutsFromPrefs(prefs).contains(item), isFalse);
+      }
+      expect(composerShortcutsFromPrefs(prefs), isEmpty);
+      await tester.tap(find.text('文件变更'));
       await tester.pumpAndSettle();
-      expect(composerShortcutsFromPrefs(prefs).contains(item), isFalse);
-    }
-    expect(composerShortcutsFromPrefs(prefs), isEmpty);
-    await tester.tap(find.text('文件变更'));
-    await tester.pumpAndSettle();
-    expect(composerShortcutsFromPrefs(prefs), {ComposerShortcut.files});
-  });
+      expect(composerShortcutsFromPrefs(prefs), {ComposerShortcut.files});
+      await tester.tap(find.text(ComposerShortcut.activityHistory.label));
+      await tester.pumpAndSettle();
+      expect(composerShortcutsFromPrefs(prefs), {
+        ComposerShortcut.files,
+        ComposerShortcut.activityHistory,
+      });
+    },
+  );
 }

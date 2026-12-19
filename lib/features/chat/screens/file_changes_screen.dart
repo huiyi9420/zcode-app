@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/relay/relay_events.dart';
 import '../../../shared/theme/app_design_tokens.dart';
+import '../../../shared/widgets/chat_tool_panel.dart';
 import 'file_preview_screen.dart';
 
 /// 文件变更子页面: 点聊天里的「N 个文件已更改」卡片进来,
@@ -97,6 +98,10 @@ class _FileChangesScreenState extends State<FileChangesScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        leading: ChatToolPanel.backButton(context),
+        actions: [
+          if (ChatToolPanel.closeButton(context) case final Widget close) close,
+        ],
         title: Row(
           children: [
             const Text('文件变更'),
@@ -501,6 +506,17 @@ class _FileChangesScreenState extends State<FileChangesScreen> {
   void _openFile(BuildContext context, String path) {
     final target = parseFileLinkTarget(path, workspace: widget.workspacePath);
     if (target.path.isEmpty) return;
+    if (ChatToolPanel.of(context) != null) {
+      ChatToolPanel.push<void>(
+        context,
+        (_) => FilePreviewScreen(
+          path: target.path,
+          workspace: widget.workspacePath,
+          line: target.line,
+        ),
+      );
+      return;
+    }
     context.push(
       filePreviewRouteUrl(
         target.path,

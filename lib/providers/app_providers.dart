@@ -1,3 +1,5 @@
+import '../features/chat/widgets/work_hint_words.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
@@ -107,7 +109,8 @@ const kThemeModePrefKey = 'themeMode';
 /// 自动展开正在执行的过程，默认关闭，仅影响本机显示。
 enum ComposerShortcut {
   plan('任务进度'),
-  active('活跃中'),
+  active('活跃与结束'),
+  activityHistory('空闲时显示活动历史'),
   files('文件变更');
 
   const ComposerShortcut(this.label);
@@ -138,6 +141,20 @@ const kAutoExpandExecutionPrefKey = 'autoExpandExecution';
 final autoExpandExecutionProvider = StateProvider<bool>((ref) => false);
 bool autoExpandExecutionFromPrefs(SharedPreferences prefs) =>
     prefs.get(kAutoExpandExecutionPrefKey) == true;
+
+const kWorkHintStylesPrefKey = 'workHintStyles';
+final workHintStylesProvider = StateProvider<Set<WorkHintStyle>>(
+  (ref) => defaultWorkHintStyles,
+);
+Set<WorkHintStyle> workHintStylesFromPrefs(SharedPreferences prefs) {
+  final raw = prefs.get(kWorkHintStylesPrefKey);
+  return parseWorkHintStyles(raw is List ? raw.whereType<String>() : const []);
+}
+
+const kPlayfulWorkHintsPrefKey = 'playfulWorkHints';
+final playfulWorkHintsProvider = StateProvider<bool>((ref) => false);
+bool playfulWorkHintsFromPrefs(SharedPreferences prefs) =>
+    prefs.get(kPlayfulWorkHintsPrefKey) == true;
 
 /// The slider uses quarter-MiB steps up to five MiB.
 const kSourcePreviewLimitPrefKey = 'sourcePreviewLimitUnits';
@@ -462,20 +479,22 @@ class WorkspaceListNotifier extends StateNotifier<AsyncValue<List<Workspace>>> {
       'tasks=${tasks.length} projects合并=${merged.length}',
     );
     if (notify) {
-      // ★ 任务完成通知: displayStatus running → 非 running (任何页面/任何任务,
-      // 含桌面端跑的会话)。
-      final prevTasks = {for (final p in _ref.read(allTasksProvider)) p.id: p};
+      // 任务树把停止也归入 completed，不能把它当作成功回复。
+      final prevTasks = {
+        for (final p in _ref.read(allTasksProvider))
+          (p.hostId, Workspace.normalizePath(p.workspaceKey), p.id): p,
+      };
       for (final t in tasks) {
-        if (t.archived) continue;
-        final prev = prevTasks[t.id];
-        if (prev == null || prev.archived) continue;
-        if (prev.status == TaskStatus.running &&
-            t.status != TaskStatus.running) {
-          appLog.i('[Workspace] 任务完成: ${t.title} (${t.id})');
-          NotificationService.notifyTurnComplete(
+        final prev =
+            prevTasks[(
+              t.hostId,
+              Workspace.normalizePath(t.workspaceKey),
+              t.id,
+            )];
+        if (t.shouldNotifyStatusUpdateFrom(prev)) {
+          NotificationService.notifyTurnStatusUpdate(
             taskId: t.id,
             workspaceKey: t.workspaceKey,
-            sessionTitle: t.title,
           );
         }
       }
@@ -776,10 +795,8 @@ void _upsertIndexSessions(
     var task = _taskFromIndexSession(ws, s);
     final i = tasks.indexWhere((t) => t.id == task.id);
     if (i >= 0) {
-      // ★ sessions-index 行不带 hostId/projectId, 直接整条替换会把
-      // readTree 带来的导航信息冲掉 (跨工作区开桥必需), 从旧条目保留。
-      final old = tasks[i];
-      task = task.copyWith(hostId: old.hostId, projectId: old.projectId);
+      // 保留任务树专属字段，不用会话索引的默认值覆盖。
+      task = task.withTaskTreeMetadata(tasks[i]);
       tasks[i] = task;
     } else {
       tasks.insert(0, task);

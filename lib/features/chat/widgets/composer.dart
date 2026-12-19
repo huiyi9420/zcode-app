@@ -975,10 +975,15 @@ class ModeOptionTile extends StatelessWidget {
 
 /// 思考级别选择器 (深思考 / 浅思考 / 关闭)
 class ThoughtLevelSelector extends StatelessWidget {
-  final String level; // 'max' | 'medium' | 'nothink'
+  final String level;
+  final List<String> levels;
   final ValueChanged<String> onChanged;
 
-  const ThoughtLevelSelector({required this.level, required this.onChanged});
+  const ThoughtLevelSelector({
+    required this.level,
+    required this.onChanged,
+    this.levels = const ['max', 'medium', 'nothink'],
+  });
 
   // 中文级别名对齐网页端官方文案 (zcode.z.ai zh-CN locale)
   static const _options = <(String, IconData, String, String)>[
@@ -991,7 +996,7 @@ class ThoughtLevelSelector extends StatelessWidget {
     for (final o in _options) {
       if (o.$1 == level) return (o.$2, o.$3);
     }
-    return (Icons.psychology, '最高');
+    return (Icons.psychology, level.isEmpty ? '默认' : level);
   }
 
   void _open(BuildContext context) {
@@ -1000,7 +1005,8 @@ class ThoughtLevelSelector extends StatelessWidget {
       context: context,
       constraints: BoxConstraints(
         maxWidth: 640,
-        minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+        minHeight:
+            MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
       ),
       showDragHandle: true,
       backgroundColor: Color.alphaBlend(
@@ -1019,7 +1025,12 @@ class ThoughtLevelSelector extends StatelessWidget {
                   child: Text('思考级别', style: theme.textTheme.titleMedium),
                 ),
               ),
-              for (final o in _options)
+              for (final o in levels.map(
+                (id) => _options.firstWhere(
+                  (option) => option.$1 == id,
+                  orElse: () => (id, Icons.psychology_outlined, id, ''),
+                ),
+              ))
                 ModeOptionTile(
                   icon: o.$2,
                   title: o.$3,
@@ -1040,6 +1051,7 @@ class ThoughtLevelSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (levels.isEmpty) return const SizedBox.shrink();
     // 文本 chip 模式: 级别中文名 + 下拉箭头, 点击弹选择菜单 (对齐网页端)
     final theme = Theme.of(context);
     final cur = _current;

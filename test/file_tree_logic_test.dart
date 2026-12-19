@@ -6,10 +6,16 @@ import 'package:zcode_app/core/relay/git_api.dart';
 import 'package:zcode_app/providers/file_tree_provider.dart';
 
 FileEntry dir(String p) => FileEntry(
-  name: p.split('/').last, path: p, type: 'directory', isSymbolicLink: false,
+  name: p.split('/').last,
+  path: p,
+  type: 'directory',
+  isSymbolicLink: false,
 );
 FileEntry file(String p) => FileEntry(
-  name: p.split('/').last, path: p, type: 'file', isSymbolicLink: false,
+  name: p.split('/').last,
+  path: p,
+  type: 'file',
+  isSymbolicLink: false,
 );
 
 void main() {
@@ -21,14 +27,26 @@ void main() {
 
   test('entrySortCompare: 目录(含符号链接目录)先 + ASCII 序(大写在前)', () {
     final link = FileEntry(
-      name: 'zz', path: '/ws/zz', type: 'directory', isSymbolicLink: true,
+      name: 'zz',
+      path: '/ws/zz',
+      type: 'directory',
+      isSymbolicLink: true,
     );
     final entries = [
-      file('b.dart'), file('A.txt'), dir('m'), link, file('a.dart'),
+      file('b.dart'),
+      file('A.txt'),
+      dir('m'),
+      link,
+      file('a.dart'),
     ];
     final sorted = [...entries]..sort(entrySortCompare);
-    expect(sorted.map((e) => e.name).toList(),
-        ['m', 'zz', 'A.txt', 'a.dart', 'b.dart']);
+    expect(sorted.map((e) => e.name).toList(), [
+      'm',
+      'zz',
+      'A.txt',
+      'a.dart',
+      'b.dart',
+    ]);
   });
 
   test('buildStatusByPath: workspaceRelativePath 优先, 字母映射与 untracked', () {
@@ -46,7 +64,12 @@ void main() {
       ch('gone.txt', 'deleted'),
       ch('r.txt', 'renamed'),
     ]);
-    expect(s, {'lib/a.dart': 'M', 'new.txt': 'U', 'gone.txt': 'D', 'r.txt': 'R'});
+    expect(s, {
+      'lib/a.dart': 'M',
+      'new.txt': 'U',
+      'gone.txt': 'D',
+      'r.txt': 'R',
+    });
   });
 
   test('dirBadges: 祖先目录聚合并取最重状态 (U<M<D), 根层文件不产生角标', () {
@@ -62,9 +85,10 @@ void main() {
 
   test('visibleRows: changedOnly 只留命中文件 + 命中祖先目录 (未展开目录按前缀命中)', () {
     final roots = {
-      '/ws/a': FileTreeNode(entry: dir('/ws/a'), children: {
-        '/ws/a/b.dart': FileTreeNode(entry: file('/ws/a/b.dart')),
-      }),
+      '/ws/a': FileTreeNode(
+        entry: dir('/ws/a'),
+        children: {'/ws/a/b.dart': FileTreeNode(entry: file('/ws/a/b.dart'))},
+      ),
       '/ws/top.md': FileTreeNode(entry: file('/ws/top.md')),
     };
     final rows = visibleRows(
@@ -81,10 +105,13 @@ void main() {
 
   test('visibleRows: search 过滤按名称且保祖先链; 关闭 changedOnly 后全部可见', () {
     final roots = {
-      '/ws/a': FileTreeNode(entry: dir('/ws/a'), children: {
-        '/ws/a/needle.dart': FileTreeNode(entry: file('/ws/a/needle.dart')),
-        '/ws/a/other.dart': FileTreeNode(entry: file('/ws/a/other.dart')),
-      }),
+      '/ws/a': FileTreeNode(
+        entry: dir('/ws/a'),
+        children: {
+          '/ws/a/needle.dart': FileTreeNode(entry: file('/ws/a/needle.dart')),
+          '/ws/a/other.dart': FileTreeNode(entry: file('/ws/a/other.dart')),
+        },
+      ),
     };
     final rows = visibleRows(
       roots: roots,
@@ -95,6 +122,15 @@ void main() {
     );
     expect(rows.map((r) => r.$1.entry.name), ['a', 'needle.dart']);
     expect(rows[1].$2, 1);
+
+    final byPath = visibleRows(
+      roots: roots,
+      workspacePath: '/ws',
+      statusByPath: const {},
+      changedOnly: false,
+      search: 'a/other.dart',
+    );
+    expect(byPath.map((r) => r.$1.entry.name), ['a', 'other.dart']);
 
     final all = visibleRows(
       roots: roots,

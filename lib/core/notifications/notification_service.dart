@@ -13,7 +13,7 @@ import '../logging/app_logger.dart';
 /// 1. 前台服务常驻通知 (flutter_foreground_task): 登录后启动, 保持进程存活,
 ///    主 isolate 的 RelayClient 得以后台持续接收 WS 消息。
 ///    服务类型 remoteMessaging (Android 15 对 dataSync 有 6h 限制)。
-/// 2. 事件通知 (flutter_local_notifications): 任务完成 / 需要确认 / 需要回答,
+/// 2. 事件通知 (flutter_local_notifications): 任务状态更新 / 需要确认 / 需要回答,
 ///    仅在 app 处于后台时弹出, 点击深链到对应会话。
 ///
 /// vivo/OPPO 等厂商 ROM 还需用户在系统设置里允许「自启动」+「后台高耗电」,
@@ -28,14 +28,14 @@ class NotificationService {
   static void Function(String route)? onNavigate;
 
   // 通知 ID 分段: 不同事件类型独立 ID, 新通知覆盖同类旧通知
-  static const _idTurnComplete = 1001;
+  static const _idTurnStatusUpdate = 1001;
   static const _idPermissionBase = 2000;
   static const _idQuestion = 3000;
 
   static const _eventsChannel = AndroidNotificationDetails(
     'zcode_events',
     '任务事件',
-    channelDescription: '任务完成、需要确认、需要回答',
+    channelDescription: '任务状态更新、需要确认、需要回答',
     importance: Importance.high,
     priority: Priority.high,
     playSound: true,
@@ -167,18 +167,15 @@ class NotificationService {
   static bool get _isAppInBackground =>
       WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
 
-  /// 任务/本轮回复完成
-  static void notifyTurnComplete({
+  /// 锁屏不放会话名、错误原因，也不把任务树的状态变化解释为成功。
+  static void notifyTurnStatusUpdate({
     required String taskId,
     required String workspaceKey,
-    String? sessionTitle,
   }) {
     _showEvent(
-      id: _idTurnComplete,
-      title: '任务完成',
-      body: sessionTitle == null || sessionTitle.isEmpty
-          ? 'AI 已完成回复，点击查看'
-          : '「$sessionTitle」AI 已完成回复',
+      id: _idTurnStatusUpdate,
+      title: '会话有更新',
+      body: '打开 ZCode 查看结果',
       taskId: taskId,
       workspaceKey: workspaceKey,
     );

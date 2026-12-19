@@ -55,7 +55,23 @@ class HistoryDrawer extends ConsumerStatefulWidget {
   ConsumerState<HistoryDrawer> createState() => HistoryDrawerState();
 }
 
+enum _TaskHistoryFilter {
+  project('按项目'),
+  recent('最近更新'),
+  running('运行中');
+
+  const _TaskHistoryFilter(this.label);
+  final String label;
+}
+
 class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
+  _TaskHistoryFilter _historyFilter = _TaskHistoryFilter.project;
+  bool get _canFilter =>
+      Theme.of(context).platform == TargetPlatform.iOS &&
+      widget.onSelectedInWorkspace != null;
+  bool get _crossProjectHistory =>
+      _canFilter && _historyFilter != _TaskHistoryFilter.project;
+
   bool _showArchived = false;
 
   /// 「任务列表」视图: 未归入项目的任务 (分类对应网页侧栏任务区),
@@ -65,10 +81,9 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
 
   /// 默认工作区 (路径以 .zcode/workspace/default 结尾,
   /// 归一化后比较, 带斜杠的变体也算; 网页侧栏不列出它)。
-  static bool _isDefaultWorkspace(Workspace w) =>
-      Workspace.normalizePath(
-        w.workspacePath,
-      ).endsWith('.zcode/workspace/default');
+  static bool _isDefaultWorkspace(Workspace w) => Workspace.normalizePath(
+    w.workspacePath,
+  ).endsWith('.zcode/workspace/default');
 
   /// 真实项目 (切换弹窗只列这些, 与网页端 readProjects 一致):
   /// 只排除 conversation 工作区 (purpose=='conversation', Host 元数据)
@@ -86,8 +101,9 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
   /// 其余只留后两段 (如 …/projects/GoStudio), 避免绝对路径截断在半个词上。
   static String _shortWorkspacePath(String path) {
     if (path.contains('.zcode/workspace/default')) return '默认工作区';
-    final trimmed =
-        path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+    final trimmed = path.endsWith('/')
+        ? path.substring(0, path.length - 1)
+        : path;
     final parts = trimmed.split('/').where((s) => s.isNotEmpty).toList();
     if (parts.length <= 2) return trimmed;
     return '…/${parts[parts.length - 2]}/${parts.last}';
@@ -102,17 +118,15 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
             !t.archived,
       );
 
-  /// 长按会话弹出操作菜单 (归档 / 删除)
-  ///
-  /// 归档通过 zcode-task.archive/unarchive RPC 调用;
-  /// 删除为纯客户端操作 (服务器端删除 RPC 尚不可用)。
+  /// 只提供桌面端支持的归档操作，不能把本地移除冒充删除。
   void _showTaskActions(BuildContext context, Task task) {
     final theme = Theme.of(context);
     showModalBottomSheet(
       context: context,
       constraints: BoxConstraints(
         maxWidth: 640,
-        minHeight: MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
+        minHeight:
+            MediaQuery.of(context).size.height * AppSheet.minHeightFactor,
       ),
       showDragHandle: true,
       // surfaceContainerHigh 是半透明白叠加 (设计为叠在实色 bg 上),
@@ -164,21 +178,6 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                 _toggleArchive(task);
               },
             ),
-            // 删除会话 (危险操作, 红色文字)
-            ListTile(
-              leading: const Icon(
-                Icons.delete_outline,
-                color: AppColors.danger,
-              ),
-              title: const Text(
-                '删除会话',
-                style: TextStyle(color: AppColors.danger),
-              ),
-              onTap: () {
-                Navigator.pop(ctx);
-                _confirmDelete(context, task);
-              },
-            ),
             const SizedBox(height: AppSpacing.sm),
           ],
         ),
@@ -200,33 +199,6 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
           ),
         );
       }
-    }
-  }
-
-  /// 删除前确认对话框, 确认后从 allTasksProvider 移除 (纯客户端)
-  Future<void> _confirmDelete(BuildContext context, Task task) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除会话'),
-        content: Text('确定要删除「${task.title}」吗?\n此操作不可撤销。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      final tasks = List<Task>.from(ref.read(allTasksProvider));
-      tasks.removeWhere((t) => t.id == task.id);
-      ref.read(allTasksProvider.notifier).state = tasks;
     }
   }
 
@@ -293,11 +265,15 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
   }
 
   /// 分组渲染历史列表
-  Widget _buildGroupedHistory(ThemeData theme, List<Task> tasks) {
+  Widget _buildGroupedHistory(
+    ThemeData theme,
+    List<Task> tasks,
+    Map<String, String> workspaceNames,
+  ) {
     // 按时间分组 (保持已排序顺序, 分桶)
     final groups = <String, List<Task>>{};
     for (final t in tasks) {
-      final label = _timeGroupLabel(t.updatedAt);
+      final label = _timeGroupLabel(_historyTimestamp(t));
       (groups[label] ??= []).add(t);
     }
     // 固定分组顺序
@@ -310,7 +286,17 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
         for (final g in ordered) ...[
           _buildGroupHeader(g),
           for (final task in groups[g]!)
-            _buildHistoryItem(theme, task, g),
+            _buildHistoryItem(
+              theme,
+              task,
+              g,
+              _crossProjectHistory
+                  ? workspaceNames[Workspace.normalizePath(
+                          task.workspaceKey,
+                        )] ??
+                        _shortWorkspacePath(task.workspaceKey)
+                  : null,
+            ),
         ],
       ],
     );
@@ -329,9 +315,20 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
     return projects;
   }
 
+  DateTime? _historyTimestamp(Task task) =>
+      task.updatedAt ?? (_crossProjectHistory ? task.createdAt : null);
+
   /// 单个对话项 (圆角图标块 + 标题 + mono 时间/状态)
-  Widget _buildHistoryItem(ThemeData theme, Task task, String groupLabel) {
-    final isActive = task.id == widget.currentTaskId;
+  Widget _buildHistoryItem(
+    ThemeData theme,
+    Task task,
+    String groupLabel,
+    String? workspaceName,
+  ) {
+    final isActive =
+        task.id == widget.currentTaskId &&
+        (!_crossProjectHistory ||
+            Workspace.samePath(task.workspaceKey, widget.workspacePath));
     final isRunning = task.status == TaskStatus.running;
     final isArchived = task.archived;
     // 昨天组: 第二行日期与分组标题完全重复, 隐藏 (运行中标记仍保留)。
@@ -344,7 +341,8 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
       child: InkWell(
         onTap: () {
           widget.onClose(); // 关抽屉
-          if (_taskListView && widget.onSelectedInWorkspace != null) {
+          if ((_crossProjectHistory || _taskListView) &&
+              widget.onSelectedInWorkspace != null) {
             // 任务列表视图: 任务在各自工作区, 跳转带任务自身工作区
             widget.onSelectedInWorkspace!(task.id, task.workspaceKey);
           } else {
@@ -387,6 +385,15 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                         height: 1.35,
                       ),
                     ),
+                    if (workspaceName != null && workspaceName.isNotEmpty)
+                      Text(
+                        workspaceName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     // 第二行: 昨天组隐藏日期 (运行中任务仍保留运行标记)
                     if (!hideDate || isRunning) ...[
                       const SizedBox(height: 2),
@@ -419,7 +426,7 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                           ],
                           if (!hideDate)
                             Text(
-                              _formatHistTime(task.updatedAt),
+                              _formatHistTime(_historyTimestamp(task)),
                               style: AppText.mono(
                                 context,
                                 size: AppTextSizes.monoXs,
@@ -488,33 +495,39 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
     // 任务列表视图 = 未归入项目的任务 (所在工作区不是真实项目,
     // 对应网页侧栏任务区); 普通视图 = 当前工作区的任务
     // (路径归一化比较, 斜杠变体算同一个)。两者均按时间倒序。
-    final projectPaths = _sortedRealProjects(workspaces)
-        .map((w) => Workspace.normalizePath(w.workspacePath))
-        .toSet();
-    final filtered = _taskListView
-        ? allTasks.where(
-            (t) =>
-                !projectPaths.contains(
-                  Workspace.normalizePath(t.workspaceKey),
-                ) &&
-                t.archived == _showArchived,
-          )
-        : allTasks.where(
-            (t) =>
-                Workspace.samePath(t.workspaceKey, widget.workspacePath) &&
-                t.archived == _showArchived,
-          );
+    final projectPaths = _sortedRealProjects(
+      workspaces,
+    ).map((w) => Workspace.normalizePath(w.workspacePath)).toSet();
+    final filtered = allTasks.where((task) {
+      if (task.archived != _showArchived) return false;
+      if (_crossProjectHistory) {
+        // Without a workspace target a global result cannot safely be opened.
+        return task.workspaceKey.trim().isNotEmpty &&
+            (_historyFilter != _TaskHistoryFilter.running ||
+                task.status == TaskStatus.running);
+      }
+      return _taskListView
+          ? !projectPaths.contains(Workspace.normalizePath(task.workspaceKey))
+          : Workspace.samePath(task.workspaceKey, widget.workspacePath);
+    });
     final tasks = filtered.toList()
-      ..sort(
-        (a, b) => (b.updatedAt?.millisecondsSinceEpoch ?? 0).compareTo(
-          a.updatedAt?.millisecondsSinceEpoch ?? 0,
-        ),
-      );
+      ..sort((a, b) {
+        final byUpdate = (_historyTimestamp(b)?.millisecondsSinceEpoch ?? 0)
+            .compareTo(_historyTimestamp(a)?.millisecondsSinceEpoch ?? 0);
+        if (byUpdate != 0 || !_crossProjectHistory) return byUpdate;
+        final byWorkspace = a.workspaceKey.compareTo(b.workspaceKey);
+        return byWorkspace != 0 ? byWorkspace : a.id.compareTo(b.id);
+      });
+    final workspaceNames = {
+      for (final workspace in workspaces)
+        Workspace.normalizePath(workspace.workspaceKey): workspace.name,
+    };
 
     // 推开式抽屉: 不再包 Material Drawer (宽度/滑入由 RevealDrawer 负责),
     // 只保留底色壳; 颜色与原 Drawer.backgroundColor 完全一致
     return Material(
-      color: widget.backgroundColor ??
+      color:
+          widget.backgroundColor ??
           (theme.brightness == Brightness.dark
               ? AppColors.darkSurfaceElevated
               : AppColors.lightSurface),
@@ -590,9 +603,7 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
               onTap: () {
                 widget.onClose(); // 关抽屉
                 Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => const PluginsBrowserPage(),
-                  ),
+                  MaterialPageRoute(builder: (_) => const PluginsBrowserPage()),
                 );
               },
             ),
@@ -607,7 +618,7 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
               child: Row(
                 children: [
                   Text(
-                    '对话历史',
+                    _crossProjectHistory ? _historyFilter.label : '对话历史',
                     style: TextStyle(
                       fontSize: AppTextSizes.label,
                       fontWeight: FontWeight.w600,
@@ -615,6 +626,25 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                     ),
                   ),
                   const Spacer(),
+                  if (_canFilter)
+                    PopupMenuButton<_TaskHistoryFilter>(
+                      key: const ValueKey('history-filter'),
+                      tooltip: '筛选对话',
+                      icon: const Icon(Icons.filter_list_rounded),
+                      initialValue: _historyFilter,
+                      onSelected: (value) => setState(() {
+                        _historyFilter = value;
+                      }),
+                      itemBuilder: (_) => [
+                        for (final option in _TaskHistoryFilter.values)
+                          CheckedPopupMenuItem(
+                            key: ValueKey('history-filter-${option.name}'),
+                            value: option,
+                            checked: option == _historyFilter,
+                            child: Text(option.label),
+                          ),
+                      ],
+                    ),
                   GestureDetector(
                     onTap: () => setState(() => _showArchived = !_showArchived),
                     child: Container(
@@ -662,9 +692,14 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
               child: tasks.isEmpty
                   ? AppEmptyState(
                       icon: Icons.chat_bubble_outline_rounded,
-                      title: _showArchived ? '暂无已归档对话' : '暂无历史对话',
+                      title: _showArchived
+                          ? '暂无已归档对话'
+                          : _crossProjectHistory &&
+                                _historyFilter == _TaskHistoryFilter.running
+                          ? '没有运行中的对话'
+                          : '暂无历史对话',
                     )
-                  : _buildGroupedHistory(theme, tasks),
+                  : _buildGroupedHistory(theme, tasks, workspaceNames),
             ),
             // 底部固定: 项目切换 + 设置 (对齐网页手机端)
             _buildDrawerBottomBar(theme),
@@ -703,49 +738,49 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
             AppSpacing.sm,
           ),
           child: Material(
-        color: theme.colorScheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => _openProjectSwitcher(context, workspaces),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.md,
-              vertical: AppSpacing.sm + 2,
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  isDefault
-                      ? Icons.home_work_outlined
-                      : Icons.folder_outlined,
-                  size: 16,
-                  color: theme.colorScheme.onSurfaceVariant,
+            color: theme.colorScheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => _openProjectSwitcher(context, workspaces),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppSpacing.md,
+                  vertical: AppSpacing.sm + 2,
                 ),
-                const SizedBox(width: AppSpacing.sm),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontSize: AppTextSizes.bodySm,
-                      fontWeight: FontWeight.w600,
+                child: Row(
+                  children: [
+                    Icon(
+                      isDefault
+                          ? Icons.home_work_outlined
+                          : Icons.folder_outlined,
+                      size: 16,
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
-                  ),
+                    const SizedBox(width: AppSpacing.sm),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontSize: AppTextSizes.bodySm,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: AppSpacing.xs),
+                    // 向上延伸图标: 提示点击后弹窗向上展开
+                    Icon(
+                      Icons.keyboard_double_arrow_up_rounded,
+                      size: 14,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ],
                 ),
-                const SizedBox(width: AppSpacing.xs),
-                // 向上延伸图标: 提示点击后弹窗向上展开
-                Icon(
-                  Icons.keyboard_double_arrow_up_rounded,
-                  size: 14,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
         ),
       ],
     );
@@ -837,7 +872,10 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                   Navigator.pop(ctx);
                   FocusManager.instance.primaryFocus?.unfocus();
                   // 切到任务列表视图 (不切工作区, 聊天连接仍归各任务自身)
-                  setState(() => _taskListView = true);
+                  setState(() {
+                    _taskListView = true;
+                    _historyFilter = _TaskHistoryFilter.project;
+                  });
                 },
               ),
               for (final w in projects)
@@ -845,13 +883,15 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                   dense: true,
                   // 当前项目行底色高亮 (对勾/主色图标/加粗标题已存在,
                   // 再加底色让当前项一眼可见)
-                  tileColor: Workspace.samePath(w.workspaceKey, widget.workspacePath)
+                  tileColor:
+                      Workspace.samePath(w.workspaceKey, widget.workspacePath)
                       ? AppColors.accentContainer
                       : null,
                   leading: Icon(
                     Icons.folder_outlined,
                     size: 20,
-                    color: Workspace.samePath(w.workspaceKey, widget.workspacePath)
+                    color:
+                        Workspace.samePath(w.workspaceKey, widget.workspacePath)
                         ? theme.colorScheme.primary
                         : theme.colorScheme.onSurfaceVariant,
                   ),
@@ -863,7 +903,11 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                           w.name,
                           style: TextStyle(
                             fontSize: AppTextSizes.bodyMd,
-                            fontWeight: Workspace.samePath(w.workspaceKey, widget.workspacePath)
+                            fontWeight:
+                                Workspace.samePath(
+                                  w.workspaceKey,
+                                  widget.workspacePath,
+                                )
                                 ? FontWeight.w600
                                 : FontWeight.w400,
                           ),
@@ -886,7 +930,8 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
-                  trailing: Workspace.samePath(w.workspaceKey, widget.workspacePath)
+                  trailing:
+                      Workspace.samePath(w.workspaceKey, widget.workspacePath)
                       ? Icon(
                           Icons.check_rounded,
                           size: 20,
@@ -900,13 +945,15 @@ class HistoryDrawerState extends ConsumerState<HistoryDrawer> {
                     FocusManager.instance.primaryFocus?.unfocus();
                     // 切项目不关抽屉: 列表随新工作区自动刷新,
                     // 用户留在抽屉里继续选会话 (产品要求)
-                    if (w.workspaceKey != widget.workspacePath) {
-                      setState(() => _taskListView = false);
-                      widget.onSwitchWorkspace(w);
-                    } else if (_taskListView) {
-                      // 回到当前项目: 退出任务列表视图
-                      setState(() => _taskListView = false);
-                    }
+                    final changed = !Workspace.samePath(
+                      w.workspaceKey,
+                      widget.workspacePath,
+                    );
+                    setState(() {
+                      _taskListView = false;
+                      _historyFilter = _TaskHistoryFilter.project;
+                    });
+                    if (changed) widget.onSwitchWorkspace(w);
                   },
                 ),
             ],

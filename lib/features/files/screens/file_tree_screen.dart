@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/relay/workspace_file_search.dart';
+import '../../../core/relay/workspace_search_state.dart';
 import '../../../providers/file_tree_provider.dart';
 import '../../../providers/git_provider.dart';
 import '../../../shared/theme/app_design_tokens.dart';
@@ -34,11 +36,66 @@ class FileTreeScreen extends ConsumerStatefulWidget {
 class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
   String get _ws => widget.treeRef.workspacePath;
 
+  WorkspaceSearchSelection? _select;
+  SearchView _remote = (phase: SearchPhase.tree, paths: const []);
+  WorkspaceSearchState? _search;
+  bool _loadedOnly = false;
+
+  void _query(String value) {
+    final binding = ref.read(fileTreeSearchBindingProvider(widget.treeRef));
+    final ctrl = ref.read(fileTreeProvider(widget.treeRef).notifier);
+    ctrl.setSearch(value);
+    if (_select != binding?.route) {
+      _search?.dispose();
+      _search = null;
+      _select = binding?.route;
+      _remote = (phase: SearchPhase.tree, paths: const []);
+    }
+    if (binding == null || _loadedOnly) return;
+    _search ??= WorkspaceSearchState(
+      search: (query) async {
+        final answer = await binding.search(binding.route, query);
+        return switch (answer.status) {
+          WorkspaceSearchStatus.ready =>
+            answer.hits.map((hit) => hit.relativePath).toList(),
+          _ => null,
+        };
+      },
+      isCurrentRoute: () =>
+          mounted &&
+          binding.isCurrent() &&
+          ref.read(fileTreeSearchBindingProvider(widget.treeRef))?.route ==
+              binding.route,
+      onChange: (view) {
+        if (mounted) setState(() => _remote = view);
+      },
+    );
+    _search!.setQuery(value);
+  }
+
+  @override
+  void dispose() {
+    _search?.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(fileTreeProvider(widget.treeRef));
     final ctrl = ref.read(fileTreeProvider(widget.treeRef).notifier);
     final gitOk = ref.watch(gitAvailabilityProvider(_ws)).valueOrNull == true;
+    final binding = ref.watch(fileTreeSearchBindingProvider(widget.treeRef));
+    final searching =
+        state.searchQuery.trim().isNotEmpty && !state.filterChangedOnly;
+    final remote =
+        binding != null &&
+        binding.route == _select &&
+        !_loadedOnly &&
+        searching &&
+        (state.searchQuery.length <= 160);
+    final view = remote
+        ? _remote
+        : (phase: SearchPhase.tree, paths: const <String>[]);
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: CapsPageHeader.overlayStyle(context),
@@ -48,16 +105,65 @@ class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
           children: [
             _ToolRow(
               searchQuery: state.searchQuery,
-              onSearch: ctrl.setSearch,
+              onSearch: (value) {
+                _loadedOnly = state.filterChangedOnly;
+                _query(value);
+              },
+              searchHint: binding == null || state.filterChangedOnly
+                  ? '搜索已加载文件'
+                  : '搜索工作区文件名或路径',
               showFilter: gitOk,
               filterChangedOnly: state.filterChangedOnly,
-              onToggleFilter: ctrl.toggleFilter,
+              onToggleFilter: () {
+                _loadedOnly = !state.filterChangedOnly;
+                ctrl.toggleFilter();
+                if (!_loadedOnly && state.searchQuery.isNotEmpty) {
+                  _query(state.searchQuery);
+                }
+              },
               showIgnored: state.showIgnored,
               onToggleShowIgnored: ctrl.toggleShowIgnored,
               onRefresh: ctrl.refresh,
             ),
             // 工具行与树之间不画分隔线: 搜索框的填充面已经把两区分开
-            Expanded(child: _body(state, gitOk)),
+            if (searching &&
+                (binding == null ||
+                    view.phase == SearchPhase.loadedOnly ||
+                    view.phase == SearchPhase.unavailable))
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: AppSpacing.md),
+                child: Text('当前仅搜索已加载文件和目录'),
+              ),
+            Expanded(
+              child: switch (view.phase) {
+                SearchPhase.waiting => const Center(
+                  child: CircularProgressIndicator(),
+                ),
+                SearchPhase.empty => const AppEmptyState(
+                  icon: Icons.search_off_rounded,
+                  title: '没有匹配的文件或目录',
+                ),
+                SearchPhase.results => ListView.builder(
+                  itemCount: view.paths.length,
+                  itemBuilder: (context, i) {
+                    final path = view.paths[i];
+                    return ListTile(
+                      title: Text(path),
+                      trailing: IconButton(
+                        tooltip: '复制相对路径',
+                        icon: const Icon(Icons.copy_outlined),
+                        onPressed: () {
+                          if (binding?.isCurrent() == true) {
+                            Clipboard.setData(ClipboardData(text: path));
+                          }
+                        },
+                      ),
+                    );
+                  },
+                ),
+                _ => _body(state, gitOk),
+              },
+            ),
           ],
         ),
       ),
@@ -99,7 +205,7 @@ class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
       return const AppEmptyState(
         icon: Icons.search_off_rounded,
         title: '无匹配文件',
-        subtitle: '换个关键词试试',
+        subtitle: '只搜索已加载的文件和目录；可先展开目录再搜索。',
       );
     }
     final badges = dirBadges(state.statusByPath);
@@ -158,6 +264,7 @@ class _FileTreeScreenState extends ConsumerState<FileTreeScreen> {
 /// 搜索框自带 controller (State 持有), 外部清空 (clear 按钮) 走 onSearch('')。
 class _ToolRow extends StatefulWidget {
   final String searchQuery;
+  final String searchHint;
   final ValueChanged<String> onSearch;
   final bool showFilter;
   final bool filterChangedOnly;
@@ -168,6 +275,7 @@ class _ToolRow extends StatefulWidget {
 
   const _ToolRow({
     required this.searchQuery,
+    required this.searchHint,
     required this.onSearch,
     required this.showFilter,
     required this.filterChangedOnly,
@@ -218,7 +326,7 @@ class _ToolRowState extends State<_ToolRow> {
               onChanged: widget.onSearch,
               decoration: InputDecoration(
                 isDense: true,
-                hintText: '搜索文件',
+                hintText: widget.searchHint,
                 prefixIcon: const Icon(Icons.search_rounded, size: 20),
                 suffixIcon: widget.searchQuery.isEmpty
                     ? null

@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:zcode_app/core/relay/relay_auth_error.dart';
 import 'package:zcode_app/core/relay/relay_client.dart';
 import 'package:zcode_app/core/relay/relay_protocol.dart';
+import 'package:zcode_app/core/relay/rpc_codec.dart';
 import 'package:zcode_app/data/models/workspace.dart';
 
 const _sid = 'd_DEVICE0123456789abcdefAB';
@@ -380,6 +381,115 @@ void main() {
   });
 
   group('握手之后', () {
+    test(
+      'file search ignores stale and unattributed responses without logging payloads',
+      () async {
+        void sendRpc(
+          WebSocket ws,
+          List<int> header,
+          Object? body, {
+          String? relaySession,
+          int? generation,
+        }) {
+          final bytes = <int>[];
+          RpcCodec.serialize(bytes, header);
+          RpcCodec.serialize(bytes, body);
+          _send(ws, {
+            'type': 'data',
+            'payload': {
+              'zcode_type': 'rpc-frame',
+              if (relaySession != null) 'bridgeSessionId': relaySession,
+              if (generation != null) 'bridgeGeneration': generation,
+              'dataBase64': base64Encode(bytes),
+            },
+          });
+        }
+
+        final log = <String>[];
+        final relay = await _MockRelay.start((ws, frame) {
+          if (frame['type'] == 'auth_init') {
+            _send(ws, _ack('matched'));
+            return;
+          }
+          if (frame['type'] != 'data') return;
+          final payload = frame['payload'] as Map<String, dynamic>;
+          if (payload['zcode_type'] == 'workspace-bridge-open') {
+            _send(ws, {
+              'type': 'data',
+              'payload': {
+                'zcode_type': 'workspace-bridge-ready',
+                'requestId': payload['requestId'],
+              },
+            });
+            sendRpc(
+              ws,
+              [RpcCodec.typeInit],
+              null,
+              relaySession: payload['bridgeSessionId'] as String,
+              generation: payload['bridgeGeneration'] as int,
+            );
+          } else if (payload['zcode_type'] == 'rpc-frame') {
+            final request = RpcCodec.decode(
+              base64Decode(payload['dataBase64'] as String),
+            );
+            expect(request.channel, 'file');
+            expect(request.methodOrEvent, 'searchWorkspaceFiles');
+            final header = [RpcCodec.typeOk, request.id as int];
+            List<Map<String, String>> files(String name) => [
+              {
+                'name': name,
+                'path': '/synthetic-private-root/$name',
+                'relativePath': name,
+                'type': 'file',
+              },
+            ];
+            sendRpc(
+              ws,
+              header,
+              files('stale-file.txt'),
+              relaySession: 'old-bridge',
+            );
+            sendRpc(ws, header, files('unattributed-file.txt'));
+            sendRpc(
+              ws,
+              header,
+              files('current-private-result.txt'),
+              relaySession: payload['bridgeSessionId'] as String,
+              generation: payload['bridgeGeneration'] as int,
+            );
+          }
+        });
+        final client = RelayClient(
+          config: _newClient(relay).config,
+          logger: (_, message) => log.add(message),
+        );
+        addTearDown(() async {
+          await client.disconnect();
+          await relay.close();
+        });
+        await client.connect();
+        await client.openWorkspaceBridge(
+          'registered-identity',
+          taskId: 's-test',
+          taskHostId: 'local',
+        );
+        final selected = client.confirmedFileSearchRoute(
+          rootPath: '/synthetic-private-root',
+          identity: 'registered-identity',
+          hostId: 'local',
+        );
+        expect(selected, isNotNull);
+        final result = await client.searchConfirmedWorkspaceFiles(
+          selected!,
+          'private-query',
+        );
+        expect(result.hits.single.relativePath, 'current-private-result.txt');
+        expect(log.join(' '), isNot(contains('synthetic-private-root')));
+        expect(log.join(' '), isNot(contains('private-query')));
+        expect(log.join(' '), isNot(contains('current-private-result.txt')));
+      },
+    );
+
     test('bootstrap 走 data 帧, 按 requestId 配对, 结果能解析成工作区', () async {
       final relay = await _MockRelay.start((ws, frame) {
         switch (frame['type']) {

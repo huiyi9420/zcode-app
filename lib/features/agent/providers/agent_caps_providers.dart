@@ -578,47 +578,62 @@ class PluginsState {
 
 class PluginsNotifier extends StateNotifier<AsyncValue<PluginsState>> {
   PluginsNotifier(this._ref) : super(const AsyncValue.loading()) {
-    if (_ref.read(relayClientProvider) != null) load();
+    load();
   }
 
   final Ref _ref;
+  int _request = 0;
 
-  Future<void> load() async {
+  Future<void> load() => _load(includeOverview: true);
+
+  /// listPlugins 兜底 (overview 不支持时)
+  Future<void> loadFromList() => _load(includeOverview: false);
+
+  Future<void> _load({required bool includeOverview}) async {
+    if (!mounted) return;
+    final request = ++_request;
+    final route = _pluginReadRoute(_ref);
+    bool isCurrent() =>
+        mounted && request == _request && route == _pluginReadRoute(_ref);
     try {
       final (client, path, identity) = _ctx(_ref);
-      // 已安装以 listPlugins 为准 (含官方内置 seed 插件;
-      // overview 的 installedPlugins 只登记市场安装, 会漏)
       final listResp = await client.listPlugins(
         workspacePath: path,
         workspaceIdentity: identity,
       );
-      final installed = _list(listResp, 'plugins', PluginEntry.fromJson);
-
-      // 市场数据用 overview; 失败不阻塞已安装展示
-      Map<String, dynamic>? overview;
-      try {
-        overview = await client.getPluginsOverview(
-          workspacePath: path,
-          workspaceIdentity: identity,
-        );
-      } catch (e) {
-        appLog.i('[AgentCaps] overview 失败(仅市场数据受影响): $e');
+      if (!isCurrent()) return;
+      if (listResp['plugins'] is! List) {
+        throw const FormatException('桌面未返回有效的已安装插件列表');
       }
-      final ovState = _parse(overview ?? {});
-
-      // 用 overview 的同 id 条目补 icon/分类/更新状态
-      final ovInstalled = {for (final p in ovState.installed) p.id: p};
+      // The list is authoritative; overview metadata never supplies installed rows.
+      final installed = _plugins(listResp, 'plugins');
+      var overview = const PluginsState();
+      if (includeOverview) {
+        try {
+          overview = _parse(
+            await client.getPluginsOverview(
+              workspacePath: path,
+              workspaceIdentity: identity,
+            ),
+          );
+        } catch (_) {
+          // A failed/unsupported optional overview cannot hide installed plugins.
+          appLog.i('[AgentCaps] 插件市场概览不可用');
+        }
+        if (!isCurrent()) return;
+      }
+      final ovInstalled = {for (final p in overview.installed) p.id: p};
       state = AsyncValue.data(
         PluginsState(
           installed: [
             for (final p in installed) ovInstalled[p.id]?.mergeOverview(p) ?? p,
           ],
-          available: ovState.available,
-          marketplaces: ovState.marketplaces,
+          available: overview.available,
+          marketplaces: overview.marketplaces,
         ),
       );
     } catch (e, st) {
-      state = AsyncValue.error(e, st);
+      if (isCurrent()) state = AsyncValue.error(e, st);
     }
   }
 
@@ -626,41 +641,51 @@ class PluginsNotifier extends StateNotifier<AsyncValue<PluginsState>> {
     Map<String, dynamic> m,
     String key,
     T Function(Map<String, dynamic>) fromJson,
+    bool Function(T) valid,
   ) {
     final v = m[key];
     if (v is! List) return const [];
-    return v
-        .whereType<Map>()
-        .map((e) => fromJson(Map<String, dynamic>.from(e)))
-        .toList();
+    final rows = <T>[];
+    for (final row in v.whereType<Map>()) {
+      try {
+        final parsed = fromJson(Map<String, dynamic>.from(row));
+        if (valid(parsed)) rows.add(parsed);
+      } on TypeError {
+        // Keep independently valid entries if one row changed shape.
+      } on FormatException {
+        // Malformed listings are not actionable.
+      }
+    }
+    return rows;
   }
 
-  PluginsState _parse(Map<String, dynamic> overview) {
-    // capability.supported == false 时 overview 是退役空壳 → 走 listPlugins 兜底
-    final capability = (overview['capability'] ?? const {}) as Map;
-    if (capability['supported'] == false) {
+  static List<PluginEntry> _plugins(Map<String, dynamic> source, String key) =>
+      _list(
+        source,
+        key,
+        PluginEntry.fromJson,
+        (p) => p.id.trim().isNotEmpty && p.name.trim().isNotEmpty,
+      );
+
+  static PluginsState _parse(Map<String, dynamic> overview) {
+    final capability = overview['capability'];
+    if (capability != null &&
+        (capability is! Map ||
+            (capability.containsKey('supported') &&
+                capability['supported'] != true))) {
       return const PluginsState();
     }
     return PluginsState(
-      installed: _list(overview, 'installedPlugins', PluginEntry.fromJson),
-      available: _list(overview, 'availablePlugins', PluginEntry.fromJson),
-      marketplaces: _list(overview, 'marketplaces', MarketplaceEntry.fromJson),
+      installed: _plugins(overview, 'installedPlugins'),
+      available: _plugins(overview, 'availablePlugins'),
+      marketplaces: _list(
+        overview,
+        'marketplaces',
+        MarketplaceEntry.fromJson,
+        (market) =>
+            market.id.trim().isNotEmpty && market.name.trim().isNotEmpty,
+      ),
     );
-  }
-
-  /// listPlugins 兜底 (overview 不支持时)
-  Future<void> loadFromList() async {
-    try {
-      final (client, path, identity) = _ctx(_ref);
-      final resp = await client.listPlugins(
-        workspacePath: path,
-        workspaceIdentity: identity,
-      );
-      final installed = _list(resp, 'plugins', PluginEntry.fromJson);
-      state = AsyncValue.data(PluginsState(installed: installed));
-    } catch (e, st) {
-      state = AsyncValue.error(e, st);
-    }
   }
 
   Future<void> setEnabled(PluginEntry plugin, bool enabled) async {
@@ -742,10 +767,39 @@ class PluginsNotifier extends StateNotifier<AsyncValue<PluginsState>> {
   }
 }
 
+final _pluginReadScopeProvider = Provider((ref) {
+  final client = ref.watch(relayClientProvider);
+  final ws = ref.watch(selectedWorkspaceProvider);
+  return (client, ws?.workspacePath, ws?.workspaceIdentity, ws?.hostId);
+});
+
+(Object?, String?, String?, String?) _pluginReadRoute(Ref ref) =>
+    ref.read(_pluginReadScopeProvider);
+
 final pluginsProvider =
-    StateNotifierProvider<PluginsNotifier, AsyncValue<PluginsState>>(
-      (ref) => PluginsNotifier(ref),
+    StateNotifierProvider<PluginsNotifier, AsyncValue<PluginsState>>((ref) {
+      ref.watch(_pluginReadScopeProvider);
+      return PluginsNotifier(ref);
+    });
+
+/// Legacy catalog fallback for the market/search screens only. It follows the
+/// same route dependencies as the installed overview and never stores results in
+/// page State, so queued data cannot carry over after host/workspace changes.
+final pluginCatalogProvider = FutureProvider.autoDispose<List<PluginEntry>>((
+  ref,
+) async {
+  ref.watch(_pluginReadScopeProvider);
+  try {
+    final (client, path, identity) = _ctx(ref);
+    final resp = await client.getPluginReferenceCatalog(
+      workspacePath: path,
+      workspaceIdentity: identity,
     );
+    return PluginsNotifier._plugins(resp, 'plugins');
+  } catch (_) {
+    return const [];
+  }
+});
 
 // ================================================================
 // 外部 Agent 导入

@@ -27,6 +27,7 @@ import '../../../shared/widgets/update_dialog.dart';
 import '../../agent/screens/cap_pages.dart';
 import '../../agent/widgets/caps_page_chrome.dart';
 import '../../chat/screens/usage_stats_page.dart';
+import '../../chat/widgets/work_hint_words.dart';
 import 'remote_settings_screen.dart';
 
 /// 设置页 — DNA 提取自参考截图 (hallmark study):
@@ -44,6 +45,7 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _savingAutoExpandExecution = false;
+  bool _savingPlayfulWorkHints = false;
   double? _draftSourceLimit;
   bool _savingSourceLimit = false;
 
@@ -294,6 +296,44 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                       ),
                       _SettingsRow(
+                        icon: Icons.auto_awesome_outlined,
+                        title: '趣味工作提示',
+                        subtitle: '默认关闭。确认任务正在运行后，按实际阶段轮换短句。',
+                        trailing: Switch.adaptive(
+                          value: ref.watch(playfulWorkHintsProvider),
+                          onChanged: _savingPlayfulWorkHints
+                              ? null
+                              : _applyPlayfulWorkHints,
+                        ),
+                      ),
+                      if (ref.watch(playfulWorkHintsProvider))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.lg,
+                            vertical: 6,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('文案风格（多选时随机）'),
+                              Wrap(
+                                spacing: 8,
+                                children: [
+                                  for (final style in WorkHintStyle.values)
+                                    FilterChip(
+                                      label: Text(style.label),
+                                      selected: ref
+                                          .watch(workHintStylesProvider)
+                                          .contains(style),
+                                      onSelected: (value) =>
+                                          _applyWorkHintStyle(style, value),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      _SettingsRow(
                         icon: Icons.description_outlined,
                         title: '源码预览上限',
                         subtitle: '只影响源码查看，不限制网页预览',
@@ -408,9 +448,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       _SettingsRow(
                         icon: Icons.code_outlined,
                         title: 'GitHub',
-                        onTap: () =>
-                            _openUrl('https://github.com/by-yitong/zcode-app'),
+                        onTap: () => _openUrl(
+                          theme.platform == TargetPlatform.iOS
+                              ? 'https://github.com/huiyi9420/zcode-app'
+                              : 'https://github.com/by-yitong/zcode-app',
+                        ),
                       ),
+                      if (theme.platform == TargetPlatform.iOS)
+                        _SettingsRow(
+                          icon: Icons.bug_report_outlined,
+                          title: '问题反馈',
+                          onTap: () => _openUrl(
+                            'https://github.com/huiyi9420/zcode-app/issues',
+                          ),
+                        ),
                       if (Platform.isAndroid)
                         _SettingsRow(
                           icon: Icons.bug_report_outlined,
@@ -840,6 +891,60 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       }
     } finally {
       if (mounted) setState(() => _savingAutoExpandExecution = false);
+    }
+  }
+
+  bool _savingWorkHintStyle = false;
+
+  Future<void> _applyWorkHintStyle(WorkHintStyle style, bool enabled) async {
+    if (_savingWorkHintStyle) return;
+    final next = {...ref.read(workHintStylesProvider)};
+    if (enabled) {
+      next.add(style);
+    } else {
+      if (next.length == 1) return;
+      next.remove(style);
+    }
+    _savingWorkHintStyle = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setStringList(
+        kWorkHintStylesPrefKey,
+        next.map((s) => s.name).toList(),
+      )) {
+        throw StateError('setting not saved');
+      }
+      if (mounted)
+        ref.read(workHintStylesProvider.notifier).state = Set.unmodifiable(
+          next,
+        );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存文案风格，请重试')));
+      }
+    } finally {
+      _savingWorkHintStyle = false;
+    }
+  }
+
+  Future<void> _applyPlayfulWorkHints(bool enabled) async {
+    setState(() => _savingPlayfulWorkHints = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setBool(kPlayfulWorkHintsPrefKey, enabled)) {
+        throw StateError('setting not saved');
+      }
+      if (mounted) ref.read(playfulWorkHintsProvider.notifier).state = enabled;
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存趣味工作提示，请重试')));
+      }
+    } finally {
+      if (mounted) setState(() => _savingPlayfulWorkHints = false);
     }
   }
 

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import 'chat_keyboard_dismiss_region.dart';
 import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
 
@@ -330,12 +332,16 @@ class PlanApprovalCard extends StatelessWidget {
   final ThemeData theme;
   final VoidCallback onApprove;
   final VoidCallback onReject;
+  final FocusNode? composerFocus;
+  final bool keyboardVisible;
 
   const PlanApprovalCard({
     required this.planText,
     required this.theme,
     required this.onApprove,
     required this.onReject,
+    this.composerFocus,
+    this.keyboardVisible = false,
   });
 
   @override
@@ -345,6 +351,32 @@ class PlanApprovalCard extends StatelessWidget {
     final display = planText.length > 600
         ? '\${planText.substring(0, 600)}...'
         : planText;
+
+    final scroll = SingleChildScrollView(
+      physics: keyboardVisible ? const AlwaysScrollableScrollPhysics() : null,
+      child: AiMarkdown(
+        data: display,
+        ink: theme.colorScheme.onSurface,
+        codeBg: theme.colorScheme.surfaceContainerHigh,
+        minimal: true,
+        bodyStyle: TextStyle(
+          fontSize: AppTextSizes.bodySm,
+          height: 1.5,
+          color: theme.colorScheme.onSurface,
+        ),
+        headingBase: TextStyle(
+          fontSize: AppTextSizes.body,
+          fontWeight: FontWeight.w600,
+          color: theme.colorScheme.onSurface,
+        ),
+        inlineCode: InlineCodeStyle(
+          fontFamily: kMonoFont,
+          backgroundColor: theme.colorScheme.surfaceContainerHigh,
+          borderColor: Colors.transparent,
+          fontSizeFactor: AppTextSizes.label / AppTextSizes.bodySm,
+        ),
+      ),
+    );
 
     return Container(
       margin: const EdgeInsets.fromLTRB(
@@ -385,30 +417,13 @@ class PlanApprovalCard extends StatelessWidget {
               color: theme.colorScheme.surfaceContainerLowest,
               borderRadius: BorderRadius.circular(AppRadius.sm),
             ),
-            child: SingleChildScrollView(
-              child: AiMarkdown(
-                data: display,
-                ink: theme.colorScheme.onSurface,
-                codeBg: theme.colorScheme.surfaceContainerHigh,
-                minimal: true,
-                bodyStyle: TextStyle(
-                  fontSize: AppTextSizes.bodySm,
-                  height: 1.5,
-                  color: theme.colorScheme.onSurface,
-                ),
-                headingBase: TextStyle(
-                  fontSize: AppTextSizes.body,
-                  fontWeight: FontWeight.w600,
-                  color: theme.colorScheme.onSurface,
-                ),
-                inlineCode: InlineCodeStyle(
-                  fontFamily: kMonoFont,
-                  backgroundColor: theme.colorScheme.surfaceContainerHigh,
-                  borderColor: Colors.transparent,
-                  fontSizeFactor: AppTextSizes.label / AppTextSizes.bodySm,
-                ),
-              ),
-            ),
+            child: composerFocus == null
+                ? scroll
+                : ChatKeyboardDismissRegion(
+                    keyboardVisible: keyboardVisible,
+                    composerFocus: composerFocus!,
+                    child: scroll,
+                  ),
           ),
           const SizedBox(height: AppSpacing.md),
           Row(

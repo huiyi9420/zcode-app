@@ -11,7 +11,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/logging/app_logger.dart';
-import '../../../providers/app_providers.dart';
 import '../../../shared/theme/app_design_tokens.dart';
 import '../../../shared/widgets/app_empty_state.dart';
 import '../models/capability_models.dart';
@@ -32,49 +31,6 @@ class PluginsBrowserPage extends ConsumerStatefulWidget {
 
 class _PluginsBrowserPageState extends ConsumerState<PluginsBrowserPage> {
   String _segment = 'public'; // public | personal
-  bool _fallbackLoaded = false;
-
-  @override
-  void initState() {
-    super.initState();
-    // overview 可能还没拉, 触发一次
-    final st = ref.read(pluginsProvider).valueOrNull;
-    if (st == null || st.available.isEmpty) {
-      ref.read(pluginsProvider.notifier).load();
-    }
-  }
-
-  /// available 为空时用 catalog 兜底 (无 listing 元数据但有基本字段)
-  Future<void> _ensureFallback() async {
-    if (_fallbackLoaded) return;
-    final st = ref.read(pluginsProvider).valueOrNull;
-    if (st != null && st.available.isNotEmpty) return;
-    _fallbackLoaded = true;
-    try {
-      final client = ref.read(relayClientProvider);
-      final ws = ref.read(selectedWorkspaceProvider);
-      if (client == null || ws == null) return;
-      final resp = await client.getPluginReferenceCatalog(
-        workspacePath: ws.workspacePath,
-        workspaceIdentity: ws.workspaceIdentity,
-      );
-      final raw = resp['plugins'];
-      if (raw is List && raw.isNotEmpty) {
-        // 合成 available (provider 状态不动, 本地用 State 存)
-        setState(() {
-          _catalogFallback = raw
-              .whereType<Map>()
-              .map((m) => PluginEntry.fromJson(Map<String, dynamic>.from(m)))
-              .toList();
-        });
-      }
-    } catch (e) {
-      appLog.i('[PluginsBrowser] catalog 兜底失败(忽略): $e');
-    }
-  }
-
-  List<PluginEntry>? _catalogFallback;
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -97,12 +53,15 @@ class _PluginsBrowserPageState extends ConsumerState<PluginsBrowserPage> {
             onAction: () => ref.read(pluginsProvider.notifier).load(),
           ),
           data: (state) {
-            var available = state.available;
-            if (available.isEmpty && _catalogFallback != null) {
-              available = _catalogFallback!;
-            } else if (available.isEmpty && !_fallbackLoaded) {
-              _ensureFallback();
+            final catalog = state.available.isEmpty
+                ? ref.watch(pluginCatalogProvider)
+                : null;
+            if (catalog?.isLoading == true) {
+              return const Center(
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              );
             }
+            final available = catalog?.valueOrNull ?? state.available;
             final marketplaces = state.marketplaces;
             // 精选集合 (各市场 featured 汇总)
             final featured = <String>{};
@@ -154,8 +113,7 @@ class _PluginsBrowserPageState extends ConsumerState<PluginsBrowserPage> {
                         )
                       : RefreshIndicator(
                           onRefresh: () async {
-                            _fallbackLoaded = false;
-                            _catalogFallback = null;
+                            ref.invalidate(pluginCatalogProvider);
                             await ref.read(pluginsProvider.notifier).load();
                           },
                           child: list.isEmpty

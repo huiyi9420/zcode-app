@@ -135,7 +135,7 @@ void main() {
           pendingInteractions: interactions,
         );
 
-    test('control patch running→非 running 走完 500ms 防抖 → 响 1 次', () async {
+    test('明确完成成功经过 500ms 防抖 → 响 1 次', () async {
       notifier.debugHandleFrameForTest(
         deltasFrame([
           const V4StateUpdated({
@@ -180,6 +180,42 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 600));
       expect(soundCalls, 0, reason: '用户主动停止不响 (防抖回调 early-return)');
     });
+
+    test(
+      'failure, manual stop and transient idle never chime success',
+      () async {
+        void phase(String value) => notifier.debugHandleFrameForTest(
+          deltasFrame([
+            V4StateUpdated({
+              'control': {'phase': value},
+            }),
+          ]),
+        );
+        for (final finalPhase in ['error', 'completedInterrupted', 'draft']) {
+          phase('running');
+          phase(finalPhase);
+          await Future<void>.delayed(const Duration(milliseconds: 550));
+          expect(soundCalls, 0, reason: finalPhase);
+        }
+        phase('running');
+        phase('completedSuccess');
+        phase('error'); // failure supersedes pending success before debounce.
+        await Future<void>.delayed(const Duration(milliseconds: 550));
+        expect(soundCalls, 0);
+        phase('running');
+        phase('draft');
+        phase('running'); // rapid idle/reconnect.
+        await Future<void>.delayed(const Duration(milliseconds: 550));
+        expect(notifier.state.isResponding, isTrue);
+        expect(soundCalls, 0);
+        phase('completedSuccess');
+        await Future<void>.delayed(const Duration(milliseconds: 550));
+        expect(soundCalls, 1);
+        phase('completedSuccess'); // duplicate terminal projection.
+        await Future<void>.delayed(const Duration(milliseconds: 550));
+        expect(soundCalls, 1);
+      },
+    );
 
     test('AI 提问行到达 (pendingQuestion 置位) → 响 1 次', () async {
       notifier.debugHandleFrameForTest(

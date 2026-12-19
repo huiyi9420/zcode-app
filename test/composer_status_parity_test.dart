@@ -130,6 +130,14 @@ void main() {
     );
     expect(find.text('处理中 1/2'), findsOneWidget);
     expect(find.text('活跃中 1'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byTooltip('查看活跃任务'),
+        matching: find.byKey(const ValueKey('composer-active-monitor')),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.account_tree_outlined), findsNothing);
     expect(find.textContaining('工作流'), findsNothing);
     expect(find.textContaining('文件变更', findRichText: true), findsNothing);
     for (final label in ['查看任务进度', '查看活跃任务']) {

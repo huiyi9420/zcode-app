@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/relay/file_api.dart';
 import '../core/relay/git_api.dart';
+import '../core/relay/workspace_file_search.dart';
 import 'app_providers.dart';
 import 'git_provider.dart';
 
@@ -179,8 +180,10 @@ String statusLetterFor(GitChange c) {
 Map<String, String> buildStatusByPath(List<GitChange> changes) => {
   for (final c in changes)
     (c.workspaceRelativePath.isNotEmpty
-            ? c.workspaceRelativePath
-            : c.repoRelativePath): statusLetterFor(c),
+        ? c.workspaceRelativePath
+        : c.repoRelativePath): statusLetterFor(
+      c,
+    ),
 };
 
 /// 状态严重度 (目录取子树最重): U(0) < A/M/R/C(1) < D(2)。
@@ -199,7 +202,8 @@ Map<String, String> dirBadges(Map<String, String> statusByPath) {
     var dir = parts.sublist(0, parts.length - 1).join('/');
     while (dir.isNotEmpty) {
       final cur = out[dir];
-      if (cur == null || _severity(e.value) > _severity(cur)) out[dir] = e.value;
+      if (cur == null || _severity(e.value) > _severity(cur))
+        out[dir] = e.value;
       final i = dir.lastIndexOf('/');
       dir = i < 0 ? '' : dir.substring(0, i);
     }
@@ -230,14 +234,16 @@ List<(FileTreeNode, int)> visibleRows({
   required String search,
 }) {
   final out = <(FileTreeNode, int)>[];
-  final q = search.toLowerCase();
+  final q = search.trim().replaceAll(r'\', '/').toLowerCase();
+  bool matches(FileTreeNode node, String relative) =>
+      (q.contains('/') ? relative : node.entry.name).toLowerCase().contains(q);
 
   bool childHit(List<(FileTreeNode, int)> rows) => rows.isNotEmpty;
 
   List<(FileTreeNode, int)>? walkNode(FileTreeNode n, int depth) {
     if (n.entry.isDirectory) {
-      final selfMatch =
-          q.isNotEmpty && n.entry.name.toLowerCase().contains(q);
+      final dirRel = relativePathOf(n.entry.path, workspacePath);
+      final selfMatch = q.isNotEmpty && matches(n, dirRel);
       final childRows = <(FileTreeNode, int)>[];
       // 下钻条件 (懒加载树语义): 展开态、或搜索中 (搜索即全量找, 深入
       // 已加载子树不管 expanded); 「全部文件」模式下未展开只渲染自身。
@@ -250,24 +256,21 @@ List<(FileTreeNode, int)> visibleRows({
           if (r != null) childRows.addAll(r);
         }
       }
-      final dirRel = relativePathOf(n.entry.path, workspacePath);
-      final statusHit = q.isEmpty &&
+      final statusHit =
+          q.isEmpty &&
           changedOnly &&
           statusByPath.keys.any((k) => k.startsWith('$dirRel/'));
       // 「全部文件」浏览 (search 空 + 非 changedOnly): 目录是树骨架,
       // 未展开也渲染自身 (不下钻)。
       final plainBrowsing = q.isEmpty && !changedOnly;
-      if (!selfMatch &&
-          !childHit(childRows) &&
-          !statusHit &&
-          !plainBrowsing) {
+      if (!selfMatch && !childHit(childRows) && !statusHit && !plainBrowsing) {
         return null;
       }
       return [(n, depth), ...childRows];
     }
     final rel = relativePathOf(n.entry.path, workspacePath);
     final kept = q.isNotEmpty
-        ? n.entry.name.toLowerCase().contains(q)
+        ? matches(n, rel)
         : (!changedOnly || statusByPath.containsKey(rel));
     return kept ? [(n, depth)] : null;
   }
@@ -329,7 +332,8 @@ class FileTreeController extends StateNotifier<FileTreeState> {
         ]);
         if (_disposed) return;
         ignoredSet = ignored.toSet();
-      } catch (_) {// 过滤是增强, 失败不挡浏览
+      } catch (_) {
+        // 过滤是增强, 失败不挡浏览
       }
       if (_disposed) return; // 内层 await 抛错时恢复点落在本 catch, 同样要挡
       bool visibleInit(FileEntry e) =>
@@ -394,7 +398,8 @@ class FileTreeController extends StateNotifier<FileTreeState> {
       final entries = await _files.readdir(dir);
       if (_disposed) return;
       _patchNode(dir, (n) => _nodeWithChildren(n, entries));
-    } catch (_) {// 目录可能被删; 手动刷新兜底
+    } catch (_) {
+      // 目录可能被删; 手动刷新兜底
     }
   }
 
@@ -418,9 +423,7 @@ class FileTreeController extends StateNotifier<FileTreeState> {
         for (final e in entries) e.path,
       ]);
       if (_disposed || ignored.isEmpty) return;
-      state = state.copyWith(
-        ignoredPaths: {...state.ignoredPaths, ...ignored},
-      );
+      state = state.copyWith(ignoredPaths: {...state.ignoredPaths, ...ignored});
     } catch (_) {}
   }
 
@@ -591,4 +594,52 @@ final fileTreeProvider = StateNotifierProvider.autoDispose
       final ctrl = FileTreeController(treeRef, files, git);
       ref.onDispose(ctrl.disposeWatcher);
       return ctrl;
+    });
+
+typedef FileTreeSearchBinding = ({
+  WorkspaceSearchSelection route,
+  bool Function() isCurrent,
+  Future<WorkspaceSearchResult> Function(WorkspaceSearchSelection, String)
+  search,
+});
+
+/// A raw path or an ambiguous workspace catalog entry is never a search target.
+final fileTreeSearchBindingProvider = Provider.autoDispose
+    .family<FileTreeSearchBinding?, FileTreeRef>((ref, target) {
+      final identity = target.workspaceIdentity;
+      if (identity == null || identity.isEmpty) return null;
+      final workspaces = ref.watch(workspaceListProvider).valueOrNull;
+      if (workspaces == null) return null;
+      final matches = workspaces.where(
+        (w) =>
+            w.workspaceIdentity == identity &&
+            w.workspacePath == target.workspacePath,
+      );
+      if (matches.length != 1) return null;
+      final workspace = matches.single;
+      final hostId = workspace.hostId;
+      if (!workspace.canBridge ||
+          workspace.projectId?.isNotEmpty != true ||
+          hostId == null ||
+          hostId.isEmpty)
+        return null;
+      ref.watch(relayConnectionStateProvider);
+      final relay = ref.watch(relayClientProvider);
+      final route = relay?.confirmedFileSearchRoute(
+        rootPath: workspace.workspacePath,
+        identity: identity,
+        hostId: hostId,
+      );
+      if (route == null || relay == null) return null;
+      return (
+        route: route,
+        search: relay.searchConfirmedWorkspaceFiles,
+        isCurrent: () =>
+            relay.confirmedFileSearchRoute(
+              rootPath: workspace.workspacePath,
+              identity: identity,
+              hostId: hostId,
+            ) ==
+            route,
+      );
     });

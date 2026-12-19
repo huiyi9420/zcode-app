@@ -306,6 +306,25 @@ class Task {
     return null;
   }
 
+  /// 任务树的 completed 也可能是用户停止。这里只决定是否给中性提醒。
+  bool shouldNotifyStatusUpdateFrom(Task? previous) =>
+      previous != null &&
+      previous.id == id &&
+      previous.hostId == hostId &&
+      Workspace.samePath(previous.workspaceKey, workspaceKey) &&
+      !previous.archived &&
+      !archived &&
+      previous.status == TaskStatus.running &&
+      (status == TaskStatus.complete || status == TaskStatus.error);
+
+  /// V4 会话索引没有归档、置顶或导航字段，以任务树的已知值为准。
+  Task withTaskTreeMetadata(Task previous) => copyWith(
+    archived: previous.archived,
+    pinned: previous.pinned,
+    hostId: previous.hostId,
+    projectId: previous.projectId,
+  );
+
   Task copyWith({
     String? title,
     TaskStatus? status,
